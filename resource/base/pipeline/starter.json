@@ -1,0 +1,158 @@
+{
+  "M5771_StartupCheck": {
+    "doc": "连接与流水线自检节点：不点击游戏画面，等待 300ms 后直接结束。",
+    "recognition": {
+      "type": "DirectHit"
+    },
+    "action": {
+      "type": "DoNothing"
+    },
+    "post_delay": 300,
+    "next": []
+  },
+  "M5771_EventRepeat_Entry": {
+    "doc": "活动刷关入口：检查是否已在准备界面、战斗中或结算界面。",
+    "recognition": {
+      "type": "DirectHit"
+    },
+    "action": {
+      "type": "DoNothing"
+    },
+    "next": [
+      "M5771_Event_Start",
+      "M5771_Event_Again",
+      "M5771_Event_Settlement",
+      "M5771_Event_AutoToggle"
+    ],
+    "on_error": [
+      "M5771_Event_NotConfigured"
+    ]
+  },
+  "M5771_Event_Start": {
+    "doc": "请使用「取图」页截取开始挑战按钮并保存为 resource/base/image/event/start.png。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "event/start.png",
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 500,
+    "timeout": 20000,
+    "next": [
+      "M5771_Event_NoStamina",
+      "M5771_Event_AutoToggle",
+      "M5771_Event_Settlement"
+    ]
+  },
+  "M5771_Event_NoStamina": {
+    "doc": "体力/灵感不足弹窗（需截取 resource/base/image/event/no_stamina.png）。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "event/no_stamina.png",
+        "threshold": 0.82
+      }
+    },
+    "action": {
+      "type": "StopTask"
+    }
+  },
+  "M5771_Event_AutoToggle": {
+    "doc": "战斗中自动托管按钮（需截取 resource/base/image/event/auto_off.png）。",
+    "enabled": true,
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "event/auto_off.png",
+        "threshold": 0.82
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 400,
+    "next": [
+      "M5771_Event_Settlement"
+    ]
+  },
+  "M5771_Event_Settlement": {
+    "doc": "结算确认画面（需截取 resource/base/image/event/settlement.png）。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "event/settlement.png",
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 800,
+    "post_wait_freezes": {
+      "time": 600
+    },
+    "next": [
+      "M5771_Event_Again",
+      "M5771_Event_Start"
+    ]
+  },
+  "M5771_Event_Again": {
+    "doc": "再次挑战按钮（需截取 resource/base/image/event/again.png）。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "event/again.png",
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 500,
+    "next": []
+  },
+  "M5771_Event_NotConfigured": {
+    "doc": "当模板图片尚未放入或界面超时未匹配时的安全收尾节点。",
+    "recognition": {
+      "type": "DirectHit"
+    },
+    "action": {
+      "type": "StopTask"
+    }
+  },
+  "M5771_DailyClaim_Entry": {
+    "doc": "日常与同调奖励领取骨架（需截取 resource/base/image/daily/claim_all.png）。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "daily/claim_all.png",
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 600,
+    "next": [
+      "M5771_DailyClaim_Confirm"
+    ]
+  },
+  "M5771_DailyClaim_Confirm": {
+    "doc": "奖励弹窗关闭/确认节点（需截取 resource/base/image/daily/confirm.png）。",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": "daily/confirm.png",
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 400
+  }
+}

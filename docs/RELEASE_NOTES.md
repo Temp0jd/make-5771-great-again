@@ -1,3 +1,28 @@
+## v0.8.0 · 基于 MaaFramework v6 的架构重构
+
+> **旧版保留**：`v0.7.8` 自研视觉识别引擎与 `.m5771pack` 示例包已完整保留在分支 **`legacy-v0.7`** 与标签 **`v0.7.8`**。
+
+### 架构升级
+- 底层截图、图像识别、OCR、后台输入与状态机执行全面迁移至 **[MaaFramework v6.0.0](https://github.com/MaaXYZ/MaaFramework)**（通过官方 Rust 绑定 `maa-framework 2.0.0` 的 `dynamic` 动态加载模式调用，遵循 LGPL-3.0，支持自由替换 `runtime/` 下的动态库）。
+- 资源与任务协议切换为标准 **ProjectInterface V2**（`interface.json` + `resource/base/pipeline/*.json`），附带官方 `schemas/*.schema.json` 与 `.vscode/settings.json`，可直接使用 VS Code 或 MaaPipelineEditor 编排复杂流程。
+- 随发行包附带 `runtime/`（官方 Windows x64 `v6.0.0` 动态库）及 `runtime/MAA-LICENSE.md`、`CREDITS.md`。
+
+### 保留与优化的界面体验
+- 完整保留「守密人行动终端」视觉风格：**4 套浅/深色毛玻璃皮肤**（弥萨格金 / 深海青 / 杏白暖 / 暗夜红）、**12 张独立侧边栏角色立绘**、**17 枚 Q 版动态情绪表情包**、精简内嵌中文字体 `NotoSansCJKsc-UI.otf`（0 缺字）。
+- 默认窗口尺寸调整为 **`1180×760`**（开箱即可完整看到侧边立绘栏），支持无边框 8 向缩放与「使用系统原生标题栏」实时切换，并自动记忆窗口尺寸；退出窗口时自动落盘 `config/config.json` 并安全停止运行队列。
+- 路径解析全部锚定可执行文件所在目录（不再受启动工作目录影响），新增 `crash.log` 崩溃日志钩子。
+
+### 核心功能
+- **运行页**：3 套 Win32 控制器预设（`FramePool`/`PrintWindow` 后台优先、前台兼容、PrintWindow 兼容），`F5` 快捷扫描窗口、`F9` 全局急停（立即切换 `Stopping` 安全停止状态与 `hilo_vanish` 表情）、任务队列勾选与 V2 参数覆写（`select` / `switch` / `checkbox` / `input` 正则校验 / 嵌套子选项）。
+- **取图页（轻量内置模板工具）**：自动扫描 `pipeline/**/*.json` 中的 `TemplateMatch` 模板引用，支持实时截屏、本地路径载入与拖拽 PNG/JPG、框选与像素微调、按 `display_short_side`（默认 `720p`）等比缩放保存、保存后自动热重载资源，以及一键复制标准 v6 `TemplateMatch` JSON 片段。
+- **日志页**：接入 MaaFramework v6 结构化 `Tasker` / `Node` / `WaitFreezes` / `Cancelled` 回调与 `Resource::get_load_detail` 文件/节点级加载诊断；内置 `debug/on_error` 与 `debug/vision` 调试截图扫描面板，支持一键「送去取图」修正模板。
+
+### 破坏性变更与升级提示
+- `v0.8.0` **不再直接读取旧版 `.m5771pack` 文件**；发行包中的可执行文件名改为 `Maa5771.exe`（压缩包内含完整 `runtime/` 与 `resource/`）。
+- 内置 `resource/base/pipeline/starter.json` 包含「连接与截图自检」及活动刷关 / 日常领取起步骨架，首次使用请在《忘却前夜》启动后于「取图」页补齐 7 张起步模板 PNG。
+
+---
+
 ## v0.7.8 · 立绘真正可见（修复被卡片挡住）
 
 ### 修复：背景立绘几乎看不见

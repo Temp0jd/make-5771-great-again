@@ -1,14 +1,14 @@
-# 美术素材来源（CREDITS）
+# 鸣谢与素材来源（CREDITS）
 
 本项目为**非官方同人工具**，与《忘却前夜》（Morimens）的开发商、发行商及运营商无任何关联。
-下列素材的著作权归原权利人（B.I.A.V. Studio / Qookka Games 等）所有，仅用于**非商业的个人学习与交流**；
-权利人如有异议，请通过 [GitHub Issues](https://github.com/Temp0jd/make-5771-great-again/issues) 联系，我们会立即移除相关文件。
+下列游戏相关美术素材的著作权归原权利人（B.I.A.V. Studio / Qookka Games 等）所有，仅用于**非商业的个人学习与交流**；
+权利人如有异议，请通过项目 Issues 联系，我们会立即移除相关文件。
 
-素材**不适用**本项目的 MIT 许可证，其再使用须遵循原权利人的规定。
+美术素材**不适用**本项目的 MIT 代码许可证，其再使用须遵循原权利人的规定。
 
-## 内嵌背景立绘（`assets/art/portraits/`）
+## 1. 内嵌背景立绘（`assets/art/portraits/`）
 
-用于运行时随机显示的半透明背景装饰。文件经裁切与降采样（最长边 ≤512px）后内嵌进程序。
+用于界面侧边栏的半透明角色立绘装饰（12 张，最长边 ≤512px）。
 
 | 文件 | 原始文件 | 来源 |
 | --- | --- | --- |
@@ -25,13 +25,15 @@
 | `ramona-timeworn-portrait-card.png` | Ramona-Timeworn_Portrait_Card.png (406x614) | [Morimens Fandom Wiki](https://static.wikia.nocookie.net/forget-last-night-morimens/images/c/cb/Ramona-Timeworn_Portrait_Card.png/revision/latest?cb=20260722000957) |
 | `wanda-portrait-card.png` | Wanda_Portrait_Card.png (406x614) | [Morimens Fandom Wiki](https://static.wikia.nocookie.net/forget-last-night-morimens/images/2/2c/Wanda_Portrait_Card.png/revision/latest?cb=20260721234440) |
 
-## 内嵌表情包（`assets/emoji/`）
+## 2. 内嵌表情包与图标（`assets/emoji/`、`assets/icon.*`）
 
-界面中用于状态反馈与装饰的 17 张表情，来源与上面相同（Morimens 社区 wiki 镜像），沿用项目原有使用范围。
+界面中用于运行状态情绪反馈与装饰的 17 张 Q 版表情包以及应用图标，源自 Morimens 社区公开表情素材，沿用原项目非商业同人使用范围。
 
-## 候选素材（`art-candidates/`，未内嵌）
+## 3. 字体（`assets/fonts/NotoSansCJKsc-UI.otf`）
 
-`art-candidates/` 是按同样方式收集的**候选**素材（头像 / 表情 / 立绘 / 纹章），**不参与编译**，也不会进入分享包。
-每张图的来源链接见 `art-candidates/manifest.json`；确定使用后会迁入 `assets/art/` 并补充到本文件。
+- **Noto Sans CJK SC**（Google / Adobe），依据 [SIL Open Font License 1.1](https://scripts.sil.org/OFL) 许可裁剪为仅包含界面所需字形的轻量 UI 子集。
 
-> 收集方式：Fandom wiki 的 MediaWiki API 枚举公开文件并下载原始文件，经 Pillow 裁切/降采样。没有解包游戏客户端，也没有绕过登录或付费内容。
+## 4. 核心开源依赖
+
+- **[MaaFramework](https://github.com/MaaXYZ/MaaFramework)** & **[maa-framework-rs](https://github.com/MaaXYZ/maa-framework-rs)**：LGPL-3.0 协议。本项目通过动态加载（`runtime/MaaFramework.dll` / `libMaaFramework.so`）调用，用户可随时自由替换官方或自行编译的同版本动态库；发行包中同步附带 `runtime/MAA-LICENSE.md`。
+- **[egui / eframe](https://github.com/emilk/egui)**：MIT / Apache-2.0 双许可，提供轻量桌面 GUI 壳。

@@ -1,0 +1,12 @@
+{
+  "json.schemas": [
+    {
+      "fileMatch": ["interface.json"],
+      "url": "./schemas/interface.schema.json"
+    },
+    {
+      "fileMatch": ["resource/*/pipeline/**/*.json"],
+      "url": "./schemas/pipeline.schema.json"
+    }
+  ]
+}

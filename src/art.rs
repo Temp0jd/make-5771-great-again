@@ -119,6 +119,10 @@ impl BackgroundArt {
     /// removing the artwork, which is how the preview tests isolate the art and
     /// measure exactly where it is painted.
     #[cfg(test)]
+    #[allow(
+        dead_code,
+        reason = "retained helper for headless portrait layout tests"
+    )]
     pub(crate) fn make_solid(&mut self, ctx: &egui::Context, color: egui::Color32, tag: &str) {
         let solid = egui::ColorImage::new([1, 1], vec![color]);
         for (index, entry) in self.portraits.iter_mut().enumerate() {

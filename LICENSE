@@ -19,3 +19,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+-------------------------------------------------------------------------------
+Third-party components & asset notices:
+1. MaaFramework / maa-framework-rs: licensed under LGPL-3.0. Loaded dynamically
+   at runtime (`dynamic` feature) so users may replace the shared libraries in
+   `runtime/` freely.
+2. assets/fonts/NotoSansCJKsc-UI.otf: subset of Noto Sans CJK SC Regular,
+   licensed under SIL Open Font License 1.1 (see assets/fonts/OFL.txt).
+3. assets/emoji/ and assets/art/portraits/: 《忘却前夜》(Morimens) fan art /
+   official battle stickers included strictly for personal non-commercial use.
+   Replace or remove these files before any commercial redistribution.

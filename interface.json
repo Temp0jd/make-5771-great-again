@@ -1,0 +1,232 @@
+{
+  "interface_version": 2,
+  "name": "Maa5771",
+  "label": "Make 5771 Great Again · MAA",
+  "title": "忘却前夜 · 守密人行动终端",
+  "version": "0.8.0",
+  "description": "基于 MaaFramework v6 标准 ProjectInterface V2 的《忘却前夜》(Morimens) 视觉自动化资源包。可使用 Maa5771 直接运行，或用 VS Code / MaaPipelineEditor 编辑流程。",
+  "controller": [
+    {
+      "name": "win32_bg",
+      "label": "桌面端（后台优先）",
+      "description": "使用 Win32 FramePool / PrintWindow 后台截图与 SendMessageWithCursorPos 输入，窗口被遮挡时也可尝试运行（最小化除外）。",
+      "type": "Win32",
+      "display_short_side": 720,
+      "win32": {
+        "window_regex": "忘却前夜|Morimens",
+        "screencap": "Background",
+        "mouse": "SendMessageWithCursorPos",
+        "keyboard": "SendMessage"
+      }
+    },
+    {
+      "name": "win32_fg",
+      "label": "桌面端（前台兼容）",
+      "description": "当后台截图黑屏或游戏拒绝后台消息时切换此模式；运行期间请保持游戏窗口可见。",
+      "type": "Win32",
+      "display_short_side": 720,
+      "win32": {
+        "window_regex": "忘却前夜|Morimens",
+        "screencap": "FramePool",
+        "mouse": "Seize",
+        "keyboard": "Seize"
+      }
+    },
+    {
+      "name": "win32_gdi",
+      "label": "桌面端（PrintWindow 兼容）",
+      "description": "老旧显卡驱动或远程桌面下 FramePool 异常时使用 PrintWindow 截图。",
+      "type": "Win32",
+      "display_short_side": 720,
+      "win32": {
+        "window_regex": "忘却前夜|Morimens",
+        "screencap": "PrintWindow",
+        "mouse": "PostMessageWithCursorPos",
+        "keyboard": "PostMessage"
+      }
+    }
+  ],
+  "resource": [
+    {
+      "name": "base_zh",
+      "label": "标准中文资源（Base）",
+      "description": "默认起步资源目录（resource/base），按需放入截取的模板图片并调整 pipeline/*.json。",
+      "path": [
+        "{PROJECT_DIR}/resource/base"
+      ]
+    }
+  ],
+  "group": [
+    {
+      "name": "starter",
+      "label": "起步与自检",
+      "description": "验证连接、截图与基础 Pipeline 执行是否正常。",
+      "default_expand": true
+    },
+    {
+      "name": "farming",
+      "label": "日常与活动模板",
+      "description": "标准 MAA 流程骨架：先到「取图」页截取按钮模板保存到 resource/base/image/ 即可启用。",
+      "default_expand": true
+    }
+  ],
+  "global_option": [
+    "post_delay_preset"
+  ],
+  "task": [
+    {
+      "name": "StartupCheck",
+      "label": "连接与截图自检",
+      "entry": "M5771_StartupCheck",
+      "default_check": true,
+      "group": ["starter"],
+      "description": "不执行任何点击，仅验证 MaaFramework 引擎、资源加载与等待节奏是否正常。"
+    },
+    {
+      "name": "EventRepeat",
+      "label": "活动关卡循环（模板）",
+      "entry": "M5771_EventRepeat_Entry",
+      "default_check": false,
+      "group": ["farming"],
+      "description": "标准刷关骨架（开始战斗 → 等待结算 → 再次挑战）。请先截取对应模板 PNG 到 resource/base/image/event/。",
+      "option": [
+        "enable_auto_battle",
+        "refill_stamina_mode",
+        "start_timeout_ms"
+      ]
+    },
+    {
+      "name": "DailyClaim",
+      "label": "日常与同调领取（模板）",
+      "entry": "M5771_DailyClaim_Entry",
+      "default_check": false,
+      "group": ["farming"],
+      "description": "依次检查并领取日常/活动奖励的示例骨架，可在 resource/base/pipeline/starter.json 中扩展。"
+    }
+  ],
+  "option": {
+    "post_delay_preset": {
+      "type": "select",
+      "label": "动作后等待节奏",
+      "description": "控制每次点击后的默认缓冲时间，电脑较慢或动画掉帧时建议调高。",
+      "default_case": "normal",
+      "cases": [
+        {
+          "name": "fast",
+          "label": "快速（250ms）",
+          "pipeline_override": {
+            "M5771_Event_Start": {
+              "post_delay": 250
+            },
+            "M5771_Event_Again": {
+              "post_delay": 250
+            }
+          }
+        },
+        {
+          "name": "normal",
+          "label": "标准（500ms）",
+          "pipeline_override": {
+            "M5771_Event_Start": {
+              "post_delay": 500
+            },
+            "M5771_Event_Again": {
+              "post_delay": 500
+            }
+          }
+        },
+        {
+          "name": "safe",
+          "label": "稳妥（900ms）",
+          "pipeline_override": {
+            "M5771_Event_Start": {
+              "post_delay": 900
+            },
+            "M5771_Event_Again": {
+              "post_delay": 900
+            }
+          }
+        }
+      ]
+    },
+    "enable_auto_battle": {
+      "type": "switch",
+      "label": "进战后自动尝试开启托管",
+      "description": "若在战斗画面检测到未开启的自动战斗按钮，则点击开启。",
+      "default_case": "on",
+      "cases": [
+        {
+          "name": "on",
+          "label": "开启",
+          "pipeline_override": {
+            "M5771_Event_AutoToggle": {
+              "enabled": true
+            }
+          }
+        },
+        {
+          "name": "off",
+          "label": "关闭",
+          "pipeline_override": {
+            "M5771_Event_AutoToggle": {
+              "enabled": false
+            }
+          }
+        }
+      ]
+    },
+    "refill_stamina_mode": {
+      "type": "select",
+      "label": "体力不足处理",
+      "description": "遇到体力/灵感不足弹窗时的默认行为。",
+      "default_case": "stop",
+      "cases": [
+        {
+          "name": "stop",
+          "label": "停止当前任务",
+          "pipeline_override": {
+            "M5771_Event_NoStamina": {
+              "action": {
+                "type": "StopTask"
+              }
+            }
+          }
+        },
+        {
+          "name": "use_item",
+          "label": "点击确认补充（需补充模板）",
+          "pipeline_override": {
+            "M5771_Event_NoStamina": {
+              "action": {
+                "type": "Click"
+              },
+              "next": [
+                "M5771_Event_Start"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "start_timeout_ms": {
+      "type": "input",
+      "label": "自定义开始按钮等待超时（ms）",
+      "description": "写入 M5771_Event_Start.timeout，默认 20000 毫秒。",
+      "inputs": [
+        {
+          "name": "timeout_ms",
+          "label": "超时毫秒数",
+          "default": "20000",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{2,5}$",
+          "pattern_msg": "请输入 100 到 999999 之间的整数"
+        }
+      ],
+      "pipeline_override": {
+        "M5771_Event_Start": {
+          "timeout": "{timeout_ms}"
+        }
+      }
+    }
+  }
+}

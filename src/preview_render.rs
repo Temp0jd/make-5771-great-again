@@ -129,13 +129,8 @@ impl FrameRenderer {
         Self::default()
     }
 
-    /// Rasterises one frame to an RGBA image.
-    pub(crate) fn draw(
-        &mut self,
-        ctx: &egui::Context,
-        output: &egui::FullOutput,
-        size: [usize; 2],
-    ) -> image::RgbaImage {
+    /// Applies pending texture uploads without rasterising the frame.
+    pub(crate) fn upload_textures(&mut self, output: &egui::FullOutput) {
         for (id, delta) in &output.textures_delta.set {
             self.textures
                 .entry(*id)
@@ -146,6 +141,16 @@ impl FrameRenderer {
                 })
                 .apply(delta);
         }
+    }
+
+    /// Rasterises one frame to an RGBA image.
+    pub(crate) fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        output: &egui::FullOutput,
+        size: [usize; 2],
+    ) -> image::RgbaImage {
+        self.upload_textures(output);
         let textures = &self.textures;
         draw_frame(ctx, output, size, textures)
     }
