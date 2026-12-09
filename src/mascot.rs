@@ -1,32 +1,53 @@
+use std::sync::OnceLock;
+
 use eframe::egui;
 
-/// Chibi Morimens emoji embedded into the binary for UI decoration.
-///
-/// These are official 《忘却前夜》(Morimens) battle emojis, sourced from the
-/// community wiki mirror for personal fan use only — do not redistribute
-/// commercially. Replace or remove the `assets/emoji/` files if the project
-/// is ever published beyond personal use.
-pub struct Mascots {
-    pub keeper_hi: egui::TextureHandle,
-    pub ramona_point: egui::TextureHandle,
-    pub erika_ok: egui::TextureHandle,
-    pub wanda_work: egui::TextureHandle,
-    pub turu_sleep: egui::TextureHandle,
-    pub kekesi_cry: egui::TextureHandle,
-    pub luotan_easy: egui::TextureHandle,
-    pub ogier_salute: egui::TextureHandle,
-    pub agrippa_watch: egui::TextureHandle,
-    pub keeper_me: egui::TextureHandle,
-    pub celeste_pray: egui::TextureHandle,
-    pub dexter_cheers: egui::TextureHandle,
-    pub ramona_pro: egui::TextureHandle,
-    pub brown_dunno: egui::TextureHandle,
-    pub hilo_vanish: egui::TextureHandle,
-    pub kekesi_grudge: egui::TextureHandle,
-    pub wincor_run: egui::TextureHandle,
+/// Identifiers for the 17 embedded chibi Morimens emoji stickers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum MascotId {
+    KeeperHi = 0,
+    RamonaPoint = 1,
+    ErikaOk = 2,
+    WandaWork = 3,
+    TuruSleep = 4,
+    KekesiCry = 5,
+    LuotanEasy = 6,
+    OgierSalute = 7,
+    AgrippaWatch = 8,
+    KeeperMe = 9,
+    CelestePray = 10,
+    DexterCheers = 11,
+    RamonaPro = 12,
+    BrownDunno = 13,
+    HiloVanish = 14,
+    KekesiGrudge = 15,
+    WincorRun = 16,
 }
 
-const ENTRIES: &[(&str, &[u8])] = &[
+impl MascotId {
+    pub const ALL_LABELED: &[(Self, &str)] = &[
+        (Self::KeeperHi, "守密人·招呼"),
+        (Self::KeeperMe, "守密人·是我"),
+        (Self::RamonaPoint, "拉蒙娜·指示"),
+        (Self::RamonaPro, "拉蒙娜·专业"),
+        (Self::ErikaOk, "艾瑞卡·OK"),
+        (Self::WandaWork, "旺达·忙碌"),
+        (Self::WincorRun, "温科尔·冲刺"),
+        (Self::DexterCheers, "德克斯特·干杯"),
+        (Self::LuotanEasy, "洛坦·轻松"),
+        (Self::OgierSalute, "奥吉尔·敬礼"),
+        (Self::AgrippaWatch, "阿格里帕·观察"),
+        (Self::CelestePray, "赛蕾丝特·祈祷"),
+        (Self::TuruSleep, "图鲁·摸鱼"),
+        (Self::BrownDunno, "布朗·摊手"),
+        (Self::HiloVanish, "希洛·撤退"),
+        (Self::KekesiCry, "柯克丝·落泪"),
+        (Self::KekesiGrudge, "柯克丝·怨念"),
+    ];
+}
+
+const ENTRIES: [(&str, &[u8]); 17] = [
     ("keeper-hi", include_bytes!("../assets/emoji/keeper-hi.png")),
     (
         "ramona-point",
@@ -88,32 +109,33 @@ const ENTRIES: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// Chibi Morimens emoji embedded into the binary for UI decoration.
+///
+/// Textures are decoded lazily on first render so startup only pays for the
+/// stickers visible on the active page instead of all 17 PNGs upfront.
+///
+/// These are official 《忘却前夜》(Morimens) battle emojis, sourced from the
+/// community wiki mirror for personal fan use only — do not redistribute
+/// commercially. Replace or remove the `assets/emoji/` files if the project
+/// is ever published beyond personal use.
+pub struct Mascots {
+    slots: [OnceLock<egui::TextureHandle>; 17],
+}
+
 impl Mascots {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let mut textures = std::collections::HashMap::new();
-        for (name, bytes) in ENTRIES {
-            textures.insert(*name, load(ctx, name, bytes));
-        }
-        let mut take = |name: &str| textures.remove(name).expect("表情纹理缺失");
+    pub fn new(_ctx: &egui::Context) -> Self {
         Self {
-            keeper_hi: take("keeper-hi"),
-            ramona_point: take("ramona-point"),
-            erika_ok: take("erika-ok"),
-            wanda_work: take("wanda-work"),
-            turu_sleep: take("turu-sleep"),
-            kekesi_cry: take("kekesi-cry"),
-            luotan_easy: take("luotan-easy"),
-            ogier_salute: take("ogier-salute"),
-            agrippa_watch: take("agrippa-watch"),
-            keeper_me: take("keeper-me"),
-            celeste_pray: take("celeste-pray"),
-            dexter_cheers: take("dexter-cheers"),
-            ramona_pro: take("ramona-pro"),
-            brown_dunno: take("brown-dunno"),
-            hilo_vanish: take("hilo-vanish"),
-            kekesi_grudge: take("kekesi-grudge"),
-            wincor_run: take("wincor-run"),
+            slots: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    /// Returns the lazily decoded GPU texture for `id`.
+    pub fn get(&self, ctx: &egui::Context, id: MascotId) -> &egui::TextureHandle {
+        let idx = id as usize;
+        self.slots[idx].get_or_init(|| {
+            let (name, bytes) = ENTRIES[idx];
+            load(ctx, name, bytes)
+        })
     }
 }
 

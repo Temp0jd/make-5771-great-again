@@ -1,6 +1,6 @@
-# Make 5771 Great Again · MAA (`v0.8.0`)
+# Make 5771 Great Again · MAA (`v0.9.0`)
 
-面向《忘却前夜》（*Morimens*）的轻量级 **egui + MaaFramework v6** 桌面端运行壳层与取图工具。
+面向《忘却前夜》（*Morimens*）的轻量级 **egui + MaaFramework v6** 桌面端运行壳层、可视化流程编辑器与取图工具。
 
 > **版本说明**：`v0.8.0` 起底层切换为 MaaFramework v6 与标准 ProjectInterface V2 格式。如需旧版自研识别引擎与 `.m5771pack` 流程/示例包，请切换到分支 `legacy-v0.7` 或标签 `v0.7.8`。
 
@@ -20,7 +20,13 @@
   - 支持实时截屏、本地路径载入或直接拖拽 PNG/JPG 到窗口
   - 鼠标拖拽框选 + 像素微调 + 自动按 `display_short_side`（默认 `720p`）等比缩放保存 PNG
   - 保存后自动热重载 MaaFramework 资源，并可一键复制标准 MaaFramework v6 `TemplateMatch` JSON 片段（含可选外扩 ROI）
-- **外部标准流程编辑**：已附带官方 `schemas/interface.schema.json` 与 `schemas/pipeline.schema.json` 及 `.vscode/settings.json`，推荐使用 **VS Code** 或 **MaaPipelineEditor** 编写复杂节点图。
+- **内置可视化流程编辑器（「流程」页）**：
+  - 直接无损读写标准 `interface.json` 与 `resource/base/pipeline/*.json`，自动保留高阶字段（`option` / `focus` / `attach` / `And` / `Or` / `Custom` 等）
+  - 内置 3 套「新建流程」向导预设（空白 1 步 / 顺序点击 3 步 / 循环刷关骨架 5 步）与 5 种快捷步骤添加（找图点击 / 识字点击 / 等待分支 / 键盘按键 / 停止任务）
+  - 支持上/下移排序、复制、删除、全局安全重命名（同步更新所有 `next` / `on_error` / `target` / `interface.json` 引用）、单任务一键试跑、`Ctrl+S` 原子保存热重载，以及单节点原始 JSON 折叠编辑器
+  - **与「取图」页双向联动**：在任意找图步骤点击取图跳转后，框选即可点击 **保存并写回流程** 自动填入模板路径、阈值与 ROI
+  - 同时附带官方 `schemas/interface.schema.json` 与 `schemas/pipeline.schema.json` 及 `.vscode/settings.json`，随时无缝切换 **VS Code** 或 **MaaPipelineEditor** 协同编辑
+- **快速冷启动优化**：首帧仅加载内嵌精简 CJK 字体（~451 KB）与当前可见立绘/表情；12 张立绘与 17 枚表情按需懒解码，系统大体积回退字体（如 Windows `msyh.ttc` ~20 MB）、目录扫描与 MaaFramework 动态库加载均延后到首帧显示后的后台线程执行，并在日志中输出 DLL 加载耗时。
 - **安全与诊断**：`F9` 全局急停（即时调用 `MaaTaskerPostStop` 并切换安全停止状态）、`F5` 快捷扫描窗口、`SaveOnError` / `SaveDraw` 实时开关、结构化资源加载错误诊断、「日志」页内置 `debug/on_error` 与 `debug/vision` 调试截图浏览（一键送入「取图」修正模板）、崩溃自动记录到 `crash.log`。
 
 ## 目录结构
@@ -41,7 +47,9 @@ maa-5771/
 ├── assets/                         # 图标、17 枚 Q 版表情、12 张立绘、精简 CJK 字体
 └── src/
     ├── main.rs                     # 入口与崩溃日志钩子
-    ├── app.rs                      # 4 页 egui 界面（运行 / 取图 / 日志 / 设置）
+    ├── app.rs                      # 5 页 egui 界面（运行 / 流程 / 取图 / 日志 / 设置）
+    ├── flow.rs                     # 无损 ProjectInterface V2 / Pipeline v6 工作区模型
+    ├── flow_ui.rs                  # 「流程」页可视化编辑器 UI
     ├── engine.rs                   # 独立工作线程 + MaaFramework v6 动态封装
     ├── interface.rs                # ProjectInterface V2 解析、自检与 Override 合并
     ├── config.rs                   # 原子写入的用户配置与清单对账
@@ -80,8 +88,8 @@ cargo run --release
 
 1. 启动《忘却前夜》桌面端，在「运行」页点击 **扫描窗口** → **连接窗口**。
 2. 先勾选 **连接与截图自检** 点击 **开始执行**，确认引擎、资源包与连接正常。
-3. 切到「取图」页，点击待截取的模板标签（如 `event/start.png`），截取游戏画面后框选按钮并点击 **保存为 PNG 模板**。
-4. 如需自定义节点或分支逻辑，直接用 VS Code 打开 `resource/base/pipeline/starter.json`（自带自动补全与 Schema 校验）。
+3. 切到「流程」页（或在「运行」页点击 **+ 新建流程** / 任务右侧 **编辑**），可直接新建、编排、试跑和保存流程；在任意找图步骤中点击取图，框选后点击 **保存并写回流程** 即可完成模板与 ROI 绑定。
+4. 也可以直接切到「取图」页批量补齐缺失模板，或用 VS Code / MaaPipelineEditor 打开 `resource/base/pipeline/*.json` 编辑高阶节点图（自带 Schema 校验）。
 
 ## 开源许可与致谢
 

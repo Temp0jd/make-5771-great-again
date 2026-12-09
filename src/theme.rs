@@ -566,11 +566,12 @@ pub fn apply(ctx: &egui::Context, skin_id: &str, dark: bool) {
     ctx.set_global_style(style);
 }
 
-fn install_system_font(ctx: &egui::Context) {
+fn base_font_definitions(extra: Vec<(&'static str, Vec<u8>)>) -> FontDefinitions {
     // Bundle a small OFL-licensed Noto Sans CJK subset containing every glyph
-    // used by the application. This prevents tofu boxes on Windows systems
-    // without a Chinese language pack. System faces remain later fallbacks for
-    // user-entered names containing glyphs outside the bundled subset.
+    // used by the built-in UI so the very first frame needs zero disk I/O.
+    // Heavy OS CJK fonts (e.g. Windows msyh.ttc ~20 MB) are appended later on a
+    // background thread so user-entered flow/OCR text outside the subset still
+    // renders cleanly without delaying window startup.
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "embedded-cjk-ui".to_owned(),
@@ -578,52 +579,93 @@ fn install_system_font(ctx: &egui::Context) {
     );
     let mut loaded_names = vec!["embedded-cjk-ui".to_owned()];
 
-    let font_groups: [(&str, &[&str]); 2] = [
-        (
-            "system-ui",
-            &[
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\msyh.ttf",
-                r"C:\Windows\Fonts\msjh.ttc",
-                r"C:\Windows\Fonts\YuGothM.ttc",
-                r"C:\Windows\Fonts\msgothic.ttc",
-                r"C:\Windows\Fonts\simsun.ttc",
-                r"C:\Windows\Fonts\simhei.ttf",
-                r"C:\Windows\Fonts\Deng.ttf",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            ],
-        ),
-        (
-            "system-symbols",
-            &[
-                r"C:\Windows\Fonts\seguisym.ttf",
-                r"C:\Windows\Fonts\segoeui.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            ],
-        ),
-    ];
-
-    for (name, candidates) in font_groups {
-        if let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), FontData::from_owned(bytes).into());
-            loaded_names.push(name.to_owned());
-        }
+    for (name, bytes) in extra {
+        fonts
+            .font_data
+            .insert(name.to_owned(), FontData::from_owned(bytes).into());
+        loaded_names.push(name.to_owned());
     }
     let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
     for (index, name) in loaded_names.iter().enumerate() {
         proportional.insert(index, name.clone());
     }
     // Preserve the built-in monospaced ASCII face, then fall back to the
-    // system fonts only for CJK/symbol glyphs it cannot render.
+    // CJK/symbol fonts only for glyphs it cannot render.
     fonts
         .families
         .entry(FontFamily::Monospace)
         .or_default()
         .extend(loaded_names);
-    ctx.set_fonts(fonts);
+
+    // Register a minimal 1-glyph U+25FB ('◻') fallback box face at the tail of
+    // every family. In epaint 0.35 (with default_fonts disabled), if no face
+    // defines U+25FB, replacement_face_key collapses onto embedded-cjk-ui via '?'
+    // and Font::has_glyph() reports false negatives for every real UI glyph.
+    fonts.font_data.insert(
+        "embedded-fallback-box".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/fallback-box.ttf")).into(),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push("embedded-fallback-box".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("embedded-fallback-box".to_owned());
+    fonts
+}
+
+fn install_system_font(ctx: &egui::Context) {
+    ctx.set_fonts(base_font_definitions(Vec::new()));
+}
+
+/// Loads heavy OS fallback fonts (`msyh.ttc`, `seguisym.ttf`, Noto CJK) on a
+/// background thread so window creation and the first frame never block on a
+/// ~20 MB disk read + font-table parse.
+pub fn spawn_system_font_loader(ctx: egui::Context) {
+    let _ = std::thread::Builder::new()
+        .name("maa5771-fonts".to_owned())
+        .spawn(move || {
+            let font_groups: [(&'static str, &[&str]); 2] = [
+                (
+                    "system-ui",
+                    &[
+                        r"C:\Windows\Fonts\msyh.ttc",
+                        r"C:\Windows\Fonts\msyh.ttf",
+                        r"C:\Windows\Fonts\msjh.ttc",
+                        r"C:\Windows\Fonts\YuGothM.ttc",
+                        r"C:\Windows\Fonts\msgothic.ttc",
+                        r"C:\Windows\Fonts\simsun.ttc",
+                        r"C:\Windows\Fonts\simhei.ttf",
+                        r"C:\Windows\Fonts\Deng.ttf",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    ],
+                ),
+                (
+                    "system-symbols",
+                    &[
+                        r"C:\Windows\Fonts\seguisym.ttf",
+                        r"C:\Windows\Fonts\segoeui.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    ],
+                ),
+            ];
+
+            let mut extra = Vec::new();
+            for (name, candidates) in font_groups {
+                if let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) {
+                    extra.push((name, bytes));
+                }
+            }
+            if !extra.is_empty() {
+                ctx.set_fonts(base_font_definitions(extra));
+                ctx.request_repaint();
+            }
+        });
 }
 
 pub fn card() -> egui::Frame {
@@ -932,11 +974,16 @@ mod tests {
         super::install_system_font(&ctx);
         let _ = ctx.run_ui(eframe::egui::RawInput::default(), |_| {});
         let font_id = eframe::egui::FontId::proportional(14.0);
+        let sample = "守密人行动终端 准备执行视觉流程 工作台 识别目标 搜索范围 点击动作 等待策略 运行前检查 拖动左侧手柄排序 点击窗口比例位置 横向 纵向 客户区 简洁模式 专家模式 主流程 子流程库 调用 物品 优先级 禁止 允许随机 候选区域 数据不足 风险 售罄 嵌套 阶段标志 ←①②③④串兜双弃彩懂掩滑爬给虚颜";
         ctx.fonts_mut(|fonts| {
-            assert!(fonts.has_glyphs(
-                &font_id,
-                "守密人行动终端 准备执行视觉流程 工作台 识别目标 搜索范围 点击动作 等待策略 运行前检查 拖动左侧手柄排序 点击窗口比例位置 横向 纵向 客户区 简洁模式 专家模式 主流程 子流程库 调用 物品 优先级 禁止 允许随机 候选区域 数据不足 风险 售罄 嵌套 阶段标志"
-            ));
+            let missing: Vec<char> = sample
+                .chars()
+                .filter(|c| !fonts.has_glyph(&font_id, *c))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "embedded font missing glyphs: {missing:?}"
+            );
         });
     }
 }

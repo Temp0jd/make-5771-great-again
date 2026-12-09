@@ -543,6 +543,7 @@ impl WorkerState {
             return;
         };
 
+        let load_started = std::time::Instant::now();
         match load_library(&found) {
             Ok(()) => {
                 self.loaded_path = Some(found.clone());
@@ -556,6 +557,7 @@ impl WorkerState {
                 self.apply_debug_options(save_draw, save_on_error);
 
                 let ver = maa_version().to_owned();
+                let elapsed_ms = load_started.elapsed().as_millis();
                 self.emitter
                     .emit(EngineEvent::RuntimeChanged(RuntimeState::Ready {
                         path: found.clone(),
@@ -564,7 +566,10 @@ impl WorkerState {
                 self.emitter.log(
                     LogLevel::Success,
                     "引擎",
-                    format!("已动态加载 MaaFramework {ver}（{}）", found.display()),
+                    format!(
+                        "已动态加载 MaaFramework {ver}（{}，耗时 {elapsed_ms} ms）",
+                        found.display()
+                    ),
                 );
             }
             Err(error) => {

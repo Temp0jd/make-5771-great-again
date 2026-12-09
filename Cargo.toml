@@ -1,6 +1,6 @@
 [package]
 name = "maa-5771"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "Morimens (忘却前夜) lightweight egui runner shell powered by MaaFramework v6"
 license = "MIT"

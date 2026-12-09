@@ -20,8 +20,9 @@ use crate::engine::{
     KEYBOARD_CHOICES, LogEntry, LogLevel, MOUSE_CHOICES, QueueOutcome, QueuedTask, RunState,
     RuntimeState, SCREENCAP_CHOICES, WindowInfo,
 };
+use crate::flow_ui::{self, FlowUiAction, FlowUiState};
 use crate::interface::{InterfaceManifest, OptionDef, OptionValue};
-use crate::mascot::Mascots;
+use crate::mascot::{MascotId, Mascots};
 use crate::paths::{self, AppPaths};
 use crate::theme;
 
@@ -35,17 +36,25 @@ const MAX_OPTION_DEPTH: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
     Run,
+    Flow,
     Cropper,
     Logs,
     Settings,
 }
 
 impl AppTab {
-    pub const ALL: [Self; 4] = [Self::Run, Self::Cropper, Self::Logs, Self::Settings];
+    pub const ALL: [Self; 5] = [
+        Self::Run,
+        Self::Flow,
+        Self::Cropper,
+        Self::Logs,
+        Self::Settings,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Run => "运行",
+            Self::Flow => "流程",
             Self::Cropper => "取图",
             Self::Logs => "日志",
             Self::Settings => "设置",
@@ -74,6 +83,12 @@ struct LastRunSummary {
     summary: String,
 }
 
+#[derive(Debug, Clone)]
+struct CropperReturnTarget {
+    node_name: String,
+    step_label: String,
+}
+
 struct CropperState {
     source_label: String,
     local_path_input: String,
@@ -91,6 +106,7 @@ struct CropperState {
     existing_images: Vec<String>,
     show_existing_images: bool,
     last_saved_info: Option<String>,
+    return_target: Option<CropperReturnTarget>,
 }
 
 impl Default for CropperState {
@@ -112,6 +128,7 @@ impl Default for CropperState {
             existing_images: Vec::new(),
             show_existing_images: false,
             last_saved_info: None,
+            return_target: None,
         }
     }
 }
@@ -143,6 +160,7 @@ pub struct Maa5771App {
     expanded_tasks: BTreeSet<String>,
     preview_override_tasks: BTreeSet<String>,
     show_shared_options: bool,
+    flow_ui: FlowUiState,
     cropper: CropperState,
     pending_jump_to_cropper: bool,
 
@@ -155,6 +173,8 @@ pub struct Maa5771App {
     config_dirty_since: Option<Instant>,
     toast: Option<ToastState>,
     pending_auto_load_resource: bool,
+    pending_deferred_init: bool,
+    rendered_first_frame: bool,
 }
 
 impl Maa5771App {
@@ -210,9 +230,9 @@ impl Maa5771App {
             background_art.index_of(&config.ui.portrait_id).unwrap_or(0)
         };
         if config.ui.portrait_id.is_empty()
-            && let Some(first) = background_art.portrait(portrait_index)
+            && let Some(first) = background_art.id(portrait_index)
         {
-            config.ui.portrait_id = first.id.clone();
+            config.ui.portrait_id = first.to_owned();
         }
 
         let engine = EngineHandle::spawn(
@@ -250,6 +270,7 @@ impl Maa5771App {
             expanded_tasks: BTreeSet::new(),
             preview_override_tasks: BTreeSet::new(),
             show_shared_options: false,
+            flow_ui: FlowUiState::default(),
             cropper: CropperState::default(),
             pending_jump_to_cropper: false,
             mascots,
@@ -258,12 +279,16 @@ impl Maa5771App {
             config_dirty_since: None,
             toast: None,
             pending_auto_load_resource: auto_init_runtime,
+            pending_deferred_init: auto_init_runtime,
+            rendered_first_frame: false,
         };
 
-        app.refresh_cropper_assets();
-        app.refresh_debug_images();
-        if auto_init_runtime {
-            app.request_init_runtime();
+        // In live GUI startup, defer disk scans, heavy OS font loading, and
+        // MaaFramework DLL loading until right after the first frame paints so
+        // the window appears immediately.
+        if !auto_init_runtime {
+            app.refresh_cropper_assets();
+            app.refresh_debug_images();
         }
         app
     }
@@ -376,6 +401,11 @@ impl Maa5771App {
                 self.manifest_error = None;
                 self.mark_dirty();
                 self.refresh_cropper_assets();
+                if self.flow_ui.workspace.is_some() && !self.flow_ui.is_dirty() {
+                    let iface = self.paths.interface_path();
+                    let pipe_dir = self.active_pipeline_dir();
+                    self.flow_ui.reload(&iface, &pipe_dir);
+                }
                 self.push_log(LogLevel::Success, "清单", "已重新加载 interface.json");
                 self.set_toast(LogLevel::Success, "已重新加载 interface.json");
                 if self.runtime_state.is_ready() {
@@ -586,6 +616,201 @@ impl Maa5771App {
         self.set_toast(LogLevel::Warning, reason);
     }
 
+    fn ensure_flow_workspace_loaded(&mut self) {
+        if self.flow_ui.workspace.is_none() && self.flow_ui.load_error.is_none() {
+            let iface = self.paths.interface_path();
+            let pipe_dir = self.active_pipeline_dir();
+            self.flow_ui.reload(&iface, &pipe_dir);
+        }
+    }
+
+    fn save_flow_workspace_and_reload(&mut self) -> bool {
+        let iface = self.paths.interface_path();
+        let pipe_dir = self.active_pipeline_dir();
+        let Some(ws) = self.flow_ui.workspace.as_mut() else {
+            self.set_toast(LogLevel::Warning, "流程工作区尚未载入");
+            return false;
+        };
+        match ws.save(&iface, &pipe_dir) {
+            Ok(report) => {
+                let mut parts = Vec::new();
+                if report.saved_interface {
+                    parts.push("interface.json".to_owned());
+                }
+                if !report.saved_files.is_empty() {
+                    parts.push(format!("{} 个流程文件", report.saved_files.len()));
+                }
+                if !report.removed_files.is_empty() {
+                    parts.push(format!("清理 {} 个空文件", report.removed_files.len()));
+                }
+                let summary = if parts.is_empty() {
+                    "流程已是最新状态".to_owned()
+                } else {
+                    format!("已保存：{}", parts.join(" · "))
+                };
+                self.reload_manifest();
+                self.push_log(LogLevel::Success, "流程", summary.clone());
+                self.set_toast(LogLevel::Success, summary);
+                true
+            }
+            Err(err) => {
+                self.push_log(LogLevel::Error, "流程", err.clone());
+                self.set_toast(LogLevel::Error, err);
+                false
+            }
+        }
+    }
+
+    fn request_run_single_task(&mut self, task_name: &str, label: &str, entry: &str) {
+        if self.flow_ui.is_dirty() && !self.save_flow_workspace_and_reload() {
+            return;
+        }
+        let Some(manifest) = &self.manifest else {
+            self.set_toast(LogLevel::Error, "未加载有效的 interface.json");
+            return;
+        };
+        if !self.runtime_state.is_ready() {
+            self.set_toast(LogLevel::Warning, "MaaFramework 引擎尚未就绪");
+            return;
+        }
+        if !self.connection_state.is_connected() {
+            self.set_toast(LogLevel::Warning, "请先在「运行」页连接游戏窗口");
+            return;
+        }
+        if self.run_state.is_busy() {
+            self.set_toast(LogLevel::Warning, "当前有任务正在执行中");
+            return;
+        }
+
+        let ctrl_name = self.config.selected_controller.as_str();
+        let res_name = self.config.selected_resource.as_str();
+        let empty_map = BTreeMap::new();
+        let ctrl_opts = self
+            .config
+            .controller_options
+            .get(ctrl_name)
+            .unwrap_or(&empty_map);
+        let res_opts = self
+            .config
+            .resource_options
+            .get(res_name)
+            .unwrap_or(&empty_map);
+
+        let override_json = if manifest.find_task(task_name).is_some() {
+            let task_opts = self
+                .config
+                .tasks
+                .iter()
+                .find(|t| t.name == task_name)
+                .map(|t| &t.options)
+                .unwrap_or(&empty_map);
+            match manifest.compose_pipeline_override(
+                ctrl_name,
+                res_name,
+                task_name,
+                &self.config.global_options,
+                ctrl_opts,
+                res_opts,
+                task_opts,
+            ) {
+                Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned()),
+                Err(err) => {
+                    let msg = format!("任务「{label}」参数校验失败：{err}");
+                    self.push_log(LogLevel::Error, "流程", msg.clone());
+                    self.set_toast(LogLevel::Error, msg);
+                    return;
+                }
+            }
+        } else {
+            "{}".to_owned()
+        };
+
+        let resource_label = manifest
+            .find_resource(res_name)
+            .map(|r| r.display_name().to_owned())
+            .unwrap_or_else(|| res_name.to_owned());
+        let bundle_paths = self.active_bundle_paths();
+        let queued = vec![QueuedTask {
+            name: task_name.to_owned(),
+            label: label.to_owned(),
+            entry: entry.to_owned(),
+            repeat: 1,
+            pipeline_override_json: override_json,
+        }];
+        self.last_run = None;
+        self.run_state = RunState::Running {
+            task_index: 1,
+            task_total: 1,
+            task_label: label.to_owned(),
+            run_index: 1,
+            run_total: 1,
+            current_node: "正在启动试运行…".to_owned(),
+        };
+        self.engine
+            .start_queue(queued, resource_label, bundle_paths);
+        self.active_tab = AppTab::Run;
+        self.set_toast(LogLevel::Info, format!("已开始试运行「{label}」"));
+    }
+
+    fn handle_flow_actions(&mut self, actions: Vec<FlowUiAction>) {
+        for action in actions {
+            match action {
+                FlowUiAction::SaveAndReload => {
+                    self.save_flow_workspace_and_reload();
+                }
+                FlowUiAction::ReloadFromDisk => {
+                    let iface = self.paths.interface_path();
+                    let pipe_dir = self.active_pipeline_dir();
+                    self.flow_ui.reload(&iface, &pipe_dir);
+                    self.set_toast(LogLevel::Info, "已从磁盘重新加载流程文件");
+                }
+                FlowUiAction::TryRunTask {
+                    task_name,
+                    label,
+                    entry,
+                } => {
+                    self.request_run_single_task(&task_name, &label, &entry);
+                }
+                FlowUiAction::JumpToCropper {
+                    node_name,
+                    step_label,
+                    suggested_rel_path,
+                    threshold,
+                } => {
+                    self.cropper.node_name = node_name.clone();
+                    self.cropper.target_rel_path = suggested_rel_path;
+                    self.cropper.threshold = threshold.clamp(0.50, 0.98);
+                    self.cropper.last_saved_info = None;
+                    self.cropper.return_target = Some(CropperReturnTarget {
+                        node_name,
+                        step_label: step_label.clone(),
+                    });
+                    self.refresh_cropper_assets();
+                    self.active_tab = AppTab::Cropper;
+                    if self.connection_state.is_connected()
+                        && !self.run_state.is_busy()
+                        && self.cropper.frame.is_none()
+                    {
+                        self.engine.send(EngineCommand::Screencap);
+                    }
+                    self.set_toast(
+                        LogLevel::Info,
+                        format!("框选目标后点击「保存并写回流程」即可绑定到「{step_label}」"),
+                    );
+                }
+                FlowUiAction::OpenPipelineDir => {
+                    let pipe_dir = self.active_pipeline_dir();
+                    if let Err(err) = paths::open_in_file_manager(&pipe_dir) {
+                        self.set_toast(LogLevel::Warning, err);
+                    }
+                }
+                FlowUiAction::Toast(level, msg) => {
+                    self.set_toast(level, msg);
+                }
+            }
+        }
+    }
+
     fn refresh_debug_images(&mut self) {
         self.debug_images = cropper::list_debug_images(&self.paths.debug_dir(), 12);
     }
@@ -711,10 +936,10 @@ impl Maa5771App {
         }
     }
 
-    fn hero_mood(&self) -> (&egui::TextureHandle, &'static str, String, Color32) {
+    fn hero_mood(&self) -> (MascotId, &'static str, String, Color32) {
         if let RuntimeState::Missing { .. } = &self.runtime_state {
             return (
-                &self.mascots.brown_dunno,
+                MascotId::BrownDunno,
                 "未检测到 MaaFramework 运行时",
                 "请将官方 MAA 动态库放入 runtime/ 目录，或在「设置」中指定路径。".to_owned(),
                 theme::orange(),
@@ -722,7 +947,7 @@ impl Maa5771App {
         }
         if let RuntimeState::LoadFailed { .. } = &self.runtime_state {
             return (
-                &self.mascots.kekesi_cry,
+                MascotId::KekesiCry,
                 "引擎动态库加载失败",
                 "请检查架构匹配（x86_64）与依赖 DLL 是否完整，详情见下方提示或日志页。".to_owned(),
                 theme::red(),
@@ -743,7 +968,7 @@ impl Maa5771App {
                     format!(" · 节点 {current_node}")
                 };
                 return (
-                    &self.mascots.wincor_run,
+                    MascotId::WincorRun,
                     "正在执行 MAA 任务队列",
                     format!(
                         "[{task_index}/{task_total}] {task_label}（第 {run_index}/{run_total} 轮）{node_part}"
@@ -753,7 +978,7 @@ impl Maa5771App {
             }
             RunState::Stopping => {
                 return (
-                    &self.mascots.hilo_vanish,
+                    MascotId::HiloVanish,
                     "正在安全停止…",
                     "已向 MaaTasker 发送中断信号，等待当前识别/动作收尾。".to_owned(),
                     theme::orange(),
@@ -765,19 +990,19 @@ impl Maa5771App {
         if let Some(last) = &self.last_run {
             return match last.outcome {
                 QueueOutcome::Succeeded => (
-                    &self.mascots.dexter_cheers,
+                    MascotId::DexterCheers,
                     "本轮行动圆满完成",
                     last.summary.clone(),
                     theme::green(),
                 ),
                 QueueOutcome::Cancelled => (
-                    &self.mascots.turu_sleep,
+                    MascotId::TuruSleep,
                     "任务已按指令中止",
                     last.summary.clone(),
                     theme::orange(),
                 ),
                 QueueOutcome::Failed => (
-                    &self.mascots.kekesi_grudge,
+                    MascotId::KekesiGrudge,
                     "执行遇到异常中止",
                     format!("{} — 可前往「日志」或 debug/ 查看截图。", last.summary),
                     theme::red(),
@@ -791,7 +1016,7 @@ impl Maa5771App {
                     .map(|(w, h)| format!(" · {w}×{h}"))
                     .unwrap_or_default();
                 (
-                    &self.mascots.erika_ok,
+                    MascotId::ErikaOk,
                     "终端已就绪，随时出击",
                     format!(
                         "已连接 {label}{res_text} · 已载入 {} 个节点",
@@ -801,13 +1026,13 @@ impl Maa5771App {
                 )
             }
             ConnectionState::Connecting => (
-                &self.mascots.wanda_work,
+                MascotId::WandaWork,
                 "正在连接目标窗口…",
                 "MaaFramework Win32 控制器握手中，请稍候。".to_owned(),
                 theme::blue(),
             ),
             ConnectionState::Disconnected => (
-                &self.mascots.ramona_point,
+                MascotId::RamonaPoint,
                 "准备执行视觉流程",
                 "扫描并连接《忘却前夜》窗口，勾选任务即可启动。按 F9 可随时急停。".to_owned(),
                 theme::gold(),
@@ -884,6 +1109,12 @@ impl Maa5771App {
         {
             self.request_discover_windows();
         }
+        if self.active_tab == AppTab::Flow
+            && !self.run_state.is_busy()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+        {
+            self.save_flow_workspace_and_reload();
+        }
 
         // Drag-and-drop PNG/JPG screenshots directly into the Cropper tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -937,11 +1168,11 @@ impl Maa5771App {
                     self.config.ui.show_portrait,
                 );
                 if band.width() > 0.0
-                    && let Some(portrait) = self.background_art.portrait(self.portrait_index)
+                    && let Some(texture) = self.background_art.texture(&ctx, self.portrait_index)
                 {
                     art::paint_portrait(
                         ui.painter(),
-                        &portrait.texture,
+                        texture,
                         self.config.ui.portrait_left,
                         self.config.ui.portrait_strength.alpha(),
                         band,
@@ -969,6 +1200,7 @@ impl Maa5771App {
                             ui.set_min_width(ui.available_width());
                             match active_tab {
                                 AppTab::Run => self.render_run_page(ui),
+                                AppTab::Flow => self.render_flow_page(ui),
                                 AppTab::Cropper => self.render_cropper_page(ui),
                                 AppTab::Logs => self.render_logs_page(ui),
                                 AppTab::Settings => self.render_settings_page(ui),
@@ -981,6 +1213,13 @@ impl Maa5771App {
         self.render_toast(&ctx);
         if !self.config.ui.native_titlebar {
             render_resize_handles(&ctx);
+        }
+
+        if !self.rendered_first_frame {
+            self.rendered_first_frame = true;
+            if self.pending_deferred_init {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -1000,7 +1239,7 @@ impl Maa5771App {
             let (drag_rect, drag) = ui.allocate_exact_size(Vec2::new(drag_width, 40.0), sense);
 
             ui.painter().image(
-                self.mascots.keeper_hi.id(),
+                self.mascots.get(ui.ctx(), MascotId::KeeperHi).id(),
                 egui::Rect::from_center_size(
                     drag_rect.left_center() + Vec2::new(19.0, 0.0),
                     Vec2::splat(34.0),
@@ -1144,6 +1383,8 @@ impl Maa5771App {
                 );
                 let label_text = if tab == AppTab::Cropper && missing_tpl > 0 {
                     format!("{} ({missing_tpl})", tab.label())
+                } else if tab == AppTab::Flow && self.flow_ui.is_dirty() {
+                    format!("{}*", tab.label())
                 } else {
                     tab.label().to_owned()
                 };
@@ -1157,8 +1398,11 @@ impl Maa5771App {
 
                 if response.clicked() {
                     self.active_tab = tab;
-                    if tab == AppTab::Cropper {
-                        self.refresh_cropper_assets();
+                    match tab {
+                        AppTab::Flow => self.ensure_flow_workspace_loaded(),
+                        AppTab::Cropper => self.refresh_cropper_assets(),
+                        AppTab::Logs => self.refresh_debug_images(),
+                        AppTab::Run | AppTab::Settings => {}
                     }
                 }
             }
@@ -1195,7 +1439,8 @@ impl Maa5771App {
     }
 
     fn render_run_hero(&self, ui: &mut egui::Ui) {
-        let (mascot, heading, subtitle, accent) = self.hero_mood();
+        let (mascot_id, heading, subtitle, accent) = self.hero_mood();
+        let mascot = self.mascots.get(ui.ctx(), mascot_id);
         let title_kicker = self
             .manifest
             .as_ref()
@@ -1244,7 +1489,8 @@ impl Maa5771App {
         theme::card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::Image::new(&self.mascots.kekesi_cry).fit_to_exact_size(Vec2::splat(52.0)),
+                    egui::Image::new(self.mascots.get(ui.ctx(), MascotId::KekesiCry))
+                        .fit_to_exact_size(Vec2::splat(52.0)),
                 );
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
@@ -1279,11 +1525,14 @@ impl Maa5771App {
         let state = self.runtime_state.clone();
         theme::card().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let sticker = if matches!(state, RuntimeState::Missing { .. }) {
-                    &self.mascots.celeste_pray
-                } else {
-                    &self.mascots.kekesi_cry
-                };
+                let sticker = self.mascots.get(
+                    ui.ctx(),
+                    if matches!(state, RuntimeState::Missing { .. }) {
+                        MascotId::CelestePray
+                    } else {
+                        MascotId::KekesiCry
+                    },
+                );
                 ui.add(egui::Image::new(sticker).fit_to_exact_size(Vec2::splat(56.0)));
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
@@ -1548,7 +1797,7 @@ impl Maa5771App {
                 theme::subtle_card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::Image::new(&self.mascots.agrippa_watch)
+                            egui::Image::new(self.mascots.get(ui.ctx(), MascotId::AgrippaWatch))
                                 .fit_to_exact_size(Vec2::splat(30.0)),
                         );
                         ui.label(
@@ -1791,6 +2040,8 @@ impl Maa5771App {
 
         let mut dirty = false;
         let mut swap_indices: Option<(usize, usize)> = None;
+        let mut open_new_flow = false;
+        let mut edit_task_name: Option<String> = None;
 
         theme::card().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1801,6 +2052,13 @@ impl Maa5771App {
                         .color(theme::tertiary_label()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!busy, theme::secondary_button("+ 新建流程"))
+                        .on_hover_text("在「流程」页创建自定义新任务")
+                        .clicked()
+                    {
+                        open_new_flow = true;
+                    }
                     if ui
                         .add_enabled(!busy, theme::secondary_button("全不选"))
                         .clicked()
@@ -1924,13 +2182,19 @@ impl Maa5771App {
                 theme::subtle_card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
-                            egui::Image::new(&self.mascots.brown_dunno)
+                            egui::Image::new(self.mascots.get(ui.ctx(), MascotId::BrownDunno))
                                 .fit_to_exact_size(Vec2::splat(36.0)),
                         );
                         ui.label(
                             RichText::new("interface.json 中尚未声明任何任务。")
                                 .color(theme::secondary_label()),
                         );
+                        if ui
+                            .add_enabled(!busy, theme::primary_button("前往「流程」新建任务"))
+                            .clicked()
+                        {
+                            open_new_flow = true;
+                        }
                     });
                 });
                 return;
@@ -2076,6 +2340,13 @@ impl Maa5771App {
                                     );
                                 });
 
+                                if ui
+                                    .add_enabled(!busy, theme::secondary_button("编辑"))
+                                    .on_hover_text("在「流程」页编辑该任务的步骤与跳转")
+                                    .clicked()
+                                {
+                                    edit_task_name = Some(task_name.clone());
+                                }
                                 if !spec.option.is_empty() {
                                     let expanded = self.expanded_tasks.contains(&task_name);
                                     let lbl = if expanded { "收起参数" } else { "参数" };
@@ -2169,10 +2440,47 @@ impl Maa5771App {
         if dirty {
             self.mark_dirty();
         }
+        if open_new_flow {
+            self.ensure_flow_workspace_loaded();
+            self.flow_ui.show_new_flow_form = true;
+            self.active_tab = AppTab::Flow;
+        } else if let Some(name) = edit_task_name {
+            self.ensure_flow_workspace_loaded();
+            self.flow_ui.select_task_by_name(&name);
+            self.active_tab = AppTab::Flow;
+        }
     }
 
     // -----------------------------------------------------------------------
-    // Tab 2: Cropper (Template capture & ROI helper)
+    // Tab 2: Flow (Visual ProjectInterface V2 + Pipeline Editor)
+    // -----------------------------------------------------------------------
+
+    fn render_flow_page(&mut self, ui: &mut egui::Ui) {
+        self.ensure_flow_workspace_loaded();
+        let image_root = self.active_image_root();
+        let bundle_root = self
+            .active_bundle_paths()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.paths.root.join("resource").join("base"));
+        let mascot = self.mascots.get(ui.ctx(), MascotId::RamonaPoint).clone();
+        let busy = self.run_state.is_busy();
+        let connected = self.connection_state.is_connected();
+        let actions = flow_ui::render_flow_tab(
+            ui,
+            &mut self.flow_ui,
+            &mascot,
+            &image_root,
+            &bundle_root,
+            &self.cropper.existing_images,
+            busy,
+            connected,
+        );
+        self.handle_flow_actions(actions);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 3: Cropper (Template capture & ROI helper)
     // -----------------------------------------------------------------------
 
     fn render_cropper_page(&mut self, ui: &mut egui::Ui) {
@@ -2187,7 +2495,7 @@ impl Maa5771App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("轻量取图工具 · 配合外部编辑器")
+                        RichText::new("模板取图工具 · 与「流程」双向联动")
                             .size(12.0)
                             .color(theme::gold())
                             .strong(),
@@ -2195,7 +2503,7 @@ impl Maa5771App {
                     ui.label(RichText::new("模板截图与 ROI 坐标导出").size(22.0).strong());
                     ui.label(
                         RichText::new(
-                            "支持实时截屏或直接拖入 PNG/JPG 截图；完整节点编排请使用 VS Code（已配 JSON Schema）或 MaaPipelineEditor。",
+                            "支持实时截屏或拖入 PNG/JPG 截图；裁剪后可直接一键写回「流程」步骤，也兼容 VS Code / MaaPipelineEditor。",
                         )
                         .size(12.0)
                         .color(theme::secondary_label()),
@@ -2220,12 +2528,42 @@ impl Maa5771App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
-                        egui::Image::new(&self.mascots.ramona_pro)
+                        egui::Image::new(self.mascots.get(ui.ctx(), MascotId::RamonaPro))
                             .fit_to_exact_size(Vec2::splat(78.0)),
                     );
                 });
             });
         });
+
+        if let Some(target) = self.cropper.return_target.clone() {
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(theme::blue().gamma_multiply(0.10))
+                .stroke(Stroke::new(1.0, theme::blue().gamma_multiply(0.45)))
+                .corner_radius(14.0)
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, "来自流程", theme::blue());
+                        ui.label(
+                            RichText::new(format!(
+                                "正在为步骤「{}」({}) 取图：框选目标后点击底部「保存并写回流程」即可自动填入模板与 ROI。",
+                                target.step_label, target.node_name
+                            ))
+                            .size(12.5)
+                            .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(theme::secondary_button("取消关联")).clicked() {
+                                self.cropper.return_target = None;
+                            }
+                            if ui.add(theme::secondary_button("返回「流程」")).clicked() {
+                                self.active_tab = AppTab::Flow;
+                            }
+                        });
+                    });
+                });
+        }
 
         ui.add_space(12.0);
 
@@ -2501,7 +2839,7 @@ impl Maa5771App {
                     ui.vertical_centered(|ui| {
                         ui.add_space(18.0);
                         ui.add(
-                            egui::Image::new(&self.mascots.luotan_easy)
+                            egui::Image::new(self.mascots.get(ui.ctx(), MascotId::LuotanEasy))
                                 .fit_to_exact_size(Vec2::splat(64.0)),
                         );
                         ui.add_space(6.0);
@@ -2621,13 +2959,79 @@ impl Maa5771App {
             );
 
             ui.add_space(8.0);
+            let return_target = self.cropper.return_target.clone();
             ui.horizontal_wrapped(|ui| {
                 let can_save = self.cropper.frame.is_some()
                     && self.cropper.selection.is_some()
                     && path_check.is_ok();
-                if ui
-                    .add_enabled(can_save, theme::primary_button("保存为 PNG 模板"))
-                    .clicked()
+
+                if let Some(target) = &return_target
+                    && ui
+                        .add_enabled(can_save, theme::primary_button("保存并写回流程"))
+                        .clicked()
+                    && let (Some(frame), Some(sel)) = (&self.cropper.frame, self.cropper.selection)
+                {
+                    let resize = if self.cropper.resize_to_short_side {
+                        short_side
+                    } else {
+                        None
+                    };
+                    match cropper::save_cropped_png(
+                        frame.width,
+                        frame.height,
+                        &frame.rgba,
+                        sel,
+                        &image_root,
+                        &self.cropper.target_rel_path,
+                        resize,
+                    ) {
+                        Ok((rel, dest, fw, fh)) => {
+                            let msg = format!("已保存 {rel} ({fw}×{fh})");
+                            self.cropper.last_saved_info =
+                                Some(format!("{msg} → {}", dest.display()));
+                            self.push_log(LogLevel::Success, "取图", msg);
+                            self.ensure_flow_workspace_loaded();
+                            let applied = self.flow_ui.workspace.as_mut().is_some_and(|ws| {
+                                ws.apply_cropped_template(
+                                    &target.node_name,
+                                    &rel,
+                                    computed_roi.map(|r| r.as_array().map(|v| v as i32)),
+                                    self.cropper.threshold as f64,
+                                )
+                            });
+                            if applied {
+                                self.flow_ui.expanded_nodes.insert(target.node_name.clone());
+                                self.save_flow_workspace_and_reload();
+                                self.cropper.return_target = None;
+                                self.active_tab = AppTab::Flow;
+                                self.set_toast(
+                                    LogLevel::Success,
+                                    format!("已保存 {rel} 并写回步骤「{}」", target.step_label),
+                                );
+                            } else {
+                                self.refresh_cropper_assets();
+                                self.set_toast(
+                                    LogLevel::Warning,
+                                    format!(
+                                        "图片已保存，但未找到节点 {}（可能已被重命名或删除）",
+                                        target.node_name
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.push_log(LogLevel::Error, "取图", err.clone());
+                            self.set_toast(LogLevel::Error, err);
+                        }
+                    }
+                }
+
+                let save_btn = if return_target.is_some() {
+                    theme::secondary_button("仅保存为 PNG 模板").min_size(Vec2::new(138.0, 40.0))
+                } else {
+                    theme::primary_button("保存为 PNG 模板")
+                };
+                if ui.add_enabled(can_save, save_btn).clicked()
                     && let (Some(frame), Some(sel)) = (&self.cropper.frame, self.cropper.selection)
                 {
                     let resize = if self.cropper.resize_to_short_side {
@@ -2744,7 +3148,7 @@ impl Maa5771App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
-                        egui::Image::new(&self.mascots.ogier_salute)
+                        egui::Image::new(self.mascots.get(ui.ctx(), MascotId::OgierSalute))
                             .fit_to_exact_size(Vec2::splat(68.0)),
                     );
                 });
@@ -2873,7 +3277,7 @@ impl Maa5771App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
                     ui.add(
-                        egui::Image::new(&self.mascots.turu_sleep)
+                        egui::Image::new(self.mascots.get(ui.ctx(), MascotId::TuruSleep))
                             .fit_to_exact_size(Vec2::splat(64.0)),
                     );
                     ui.add_space(6.0);
@@ -2968,7 +3372,7 @@ impl Maa5771App {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
-                        egui::Image::new(&self.mascots.keeper_me)
+                        egui::Image::new(self.mascots.get(ui.ctx(), MascotId::KeeperMe))
                             .fit_to_exact_size(Vec2::splat(68.0)),
                     );
                 });
@@ -3103,9 +3507,9 @@ impl Maa5771App {
                 ui.add_space(8.0);
                 let current_id = self
                     .background_art
-                    .portrait(self.portrait_index)
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default();
+                    .id(self.portrait_index)
+                    .unwrap_or_default()
+                    .to_owned();
                 let ids: Vec<String> = self
                     .background_art
                     .ids()
@@ -3135,15 +3539,15 @@ impl Maa5771App {
                         });
                     if ui.add(theme::secondary_button("上一张")).clicked() {
                         self.portrait_index = (self.portrait_index + count - 1) % count;
-                        if let Some(p) = self.background_art.portrait(self.portrait_index) {
-                            self.config.ui.portrait_id = p.id.clone();
+                        if let Some(id) = self.background_art.id(self.portrait_index) {
+                            self.config.ui.portrait_id = id.to_owned();
                         }
                         dirty = true;
                     }
                     if ui.add(theme::secondary_button("下一张")).clicked() {
                         self.portrait_index = (self.portrait_index + 1) % count;
-                        if let Some(p) = self.background_art.portrait(self.portrait_index) {
-                            self.config.ui.portrait_id = p.id.clone();
+                        if let Some(id) = self.background_art.id(self.portrait_index) {
+                            self.config.ui.portrait_id = id.to_owned();
                         }
                         dirty = true;
                     }
@@ -3176,27 +3580,10 @@ impl Maa5771App {
                 .color(theme::tertiary_label()),
             );
             ui.add_space(8.0);
-            let gallery: [(&egui::TextureHandle, &str); 17] = [
-                (&self.mascots.keeper_hi, "守密人·招呼"),
-                (&self.mascots.keeper_me, "守密人·是我"),
-                (&self.mascots.ramona_point, "拉蒙娜·指示"),
-                (&self.mascots.ramona_pro, "拉蒙娜·专业"),
-                (&self.mascots.erika_ok, "艾瑞卡·OK"),
-                (&self.mascots.wanda_work, "旺达·忙碌"),
-                (&self.mascots.wincor_run, "温科尔·冲刺"),
-                (&self.mascots.dexter_cheers, "德克斯特·干杯"),
-                (&self.mascots.luotan_easy, "洛坦·轻松"),
-                (&self.mascots.ogier_salute, "奥吉尔·敬礼"),
-                (&self.mascots.agrippa_watch, "阿格里帕·观察"),
-                (&self.mascots.celeste_pray, "赛蕾丝特·祈祷"),
-                (&self.mascots.turu_sleep, "图鲁·摸鱼"),
-                (&self.mascots.brown_dunno, "布朗·摊手"),
-                (&self.mascots.hilo_vanish, "希洛·撤退"),
-                (&self.mascots.kekesi_cry, "柯克丝·落泪"),
-                (&self.mascots.kekesi_grudge, "柯克丝·怨念"),
-            ];
             ui.horizontal_wrapped(|ui| {
-                for (tex, caption) in gallery {
+                let ctx = ui.ctx().clone();
+                for &(id, caption) in MascotId::ALL_LABELED {
+                    let tex = self.mascots.get(&ctx, id);
                     ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(44.0)))
                         .on_hover_text(caption);
                 }
@@ -3447,6 +3834,13 @@ impl Maa5771App {
 
 impl eframe::App for Maa5771App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_deferred_init && self.rendered_first_frame {
+            self.pending_deferred_init = false;
+            theme::spawn_system_font_loader(ctx.clone());
+            self.refresh_cropper_assets();
+            self.refresh_debug_images();
+            self.request_init_runtime();
+        }
         self.sync_theme(ctx);
         self.process_engine_events(ctx);
         self.flush_config_if_dirty(false);
@@ -3891,6 +4285,29 @@ fn nav_icon(painter: &egui::Painter, tab: AppTab, center: egui::Pos2, color: Col
                 Stroke::NONE,
             ));
         }
+        AppTab::Flow => {
+            let stroke = Stroke::new(1.6, color);
+            let top =
+                egui::Rect::from_center_size(center + Vec2::new(-4.0, -4.5), Vec2::new(6.0, 4.5));
+            let mid =
+                egui::Rect::from_center_size(center + Vec2::new(4.0, 0.0), Vec2::new(6.0, 4.5));
+            let bot =
+                egui::Rect::from_center_size(center + Vec2::new(-4.0, 4.5), Vec2::new(6.0, 4.5));
+            painter.rect_stroke(top, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(mid, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(bot, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    center + Vec2::new(-1.0, -4.5),
+                    center + Vec2::new(1.0, -1.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(1.0, 1.5), center + Vec2::new(-1.0, 4.5)],
+                stroke,
+            );
+        }
         AppTab::Cropper => {
             let rect = egui::Rect::from_center_size(center, Vec2::splat(15.0));
             painter.rect_stroke(rect, 3.0, Stroke::new(1.6, color), egui::StrokeKind::Inside);
@@ -4034,7 +4451,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_four_tabs_headlessly_without_panic() {
+    fn renders_all_five_tabs_headlessly_without_panic() {
         let ctx = egui::Context::default();
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut app = Maa5771App::new_headless(&ctx, AppPaths::from_root(root));
@@ -4097,6 +4514,52 @@ mod tests {
         });
         let (_, _, detail, _) = app.hero_mood();
         assert_eq!(detail.matches("轮").count(), 1);
+    }
+
+    #[test]
+    fn flow_workspace_loads_lazily_and_cropper_jump_tracks_return_target() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut app = Maa5771App::new_headless(&ctx, AppPaths::from_root(root));
+
+        // Startup must NOT eagerly parse all pipeline JSONs into FlowUiState.
+        assert!(app.flow_ui.workspace.is_none());
+        assert!(!app.rendered_first_frame);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1180.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw_input.clone(), |ui| app.render(ui));
+        assert!(app.rendered_first_frame);
+        assert!(app.flow_ui.workspace.is_none());
+
+        // Switching to Flow tab triggers lazy workspace load.
+        app.set_active_tab(AppTab::Flow);
+        let _ = ctx.run_ui(raw_input, |ui| app.render(ui));
+        assert!(app.flow_ui.workspace.is_some());
+        assert!(!app.flow_ui.is_dirty());
+
+        // JumpToCropper action pre-fills Cropper target and remembers return node.
+        app.handle_flow_actions(vec![FlowUiAction::JumpToCropper {
+            node_name: "M5771_Event_Start".into(),
+            step_label: "开始挑战".into(),
+            suggested_rel_path: "event/start.png".into(),
+            threshold: 0.82,
+        }]);
+        assert_eq!(app.active_tab(), AppTab::Cropper);
+        assert_eq!(app.cropper.node_name, "M5771_Event_Start");
+        assert_eq!(app.cropper.target_rel_path, "event/start.png");
+        assert_eq!(
+            app.cropper
+                .return_target
+                .as_ref()
+                .map(|t| t.node_name.as_str()),
+            Some("M5771_Event_Start")
+        );
     }
 
     #[test]
@@ -4178,6 +4641,7 @@ mod tests {
             false,
             &[
                 (AppTab::Run, "run-light"),
+                (AppTab::Flow, "flow-light"),
                 (AppTab::Cropper, "cropper-light"),
                 (AppTab::Logs, "logs-light"),
                 (AppTab::Settings, "settings-light"),
@@ -4187,6 +4651,7 @@ mod tests {
             true,
             &[
                 (AppTab::Run, "run-dark"),
+                (AppTab::Flow, "flow-dark"),
                 (AppTab::Settings, "settings-dark"),
             ],
         );

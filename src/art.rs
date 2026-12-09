@@ -5,6 +5,8 @@
 //! Portraits are only decoration: they are downscaled for display, drawn with a
 //! low alpha so text contrast is untouched, and can be switched off.
 
+use std::sync::OnceLock;
+
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -65,41 +67,52 @@ impl PortraitStrength {
     }
 }
 
-pub struct Portrait {
-    pub id: String,
-    pub texture: egui::TextureHandle,
+struct PortraitSlot {
+    id: String,
+    bytes: &'static [u8],
+    texture: OnceLock<Option<egui::TextureHandle>>,
+}
+
+impl PortraitSlot {
+    fn decode_texture(&self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        self.texture
+            .get_or_init(|| {
+                let image = image::load_from_memory(self.bytes).ok()?;
+                let mut image = image.into_rgba8();
+                if image.width().max(image.height()) > PORTRAIT_MAX_SIZE {
+                    let scale = PORTRAIT_MAX_SIZE as f32 / image.width().max(image.height()) as f32;
+                    let width = ((image.width() as f32 * scale).round() as u32).max(1);
+                    let height = ((image.height() as f32 * scale).round() as u32).max(1);
+                    image = image::imageops::thumbnail(&image, width, height);
+                }
+                let size = [image.width() as usize, image.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                Some(ctx.load_texture(
+                    format!("background-art-{}", self.id),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ))
+            })
+            .as_ref()
+    }
 }
 
 pub struct BackgroundArt {
-    portraits: Vec<Portrait>,
+    portraits: Vec<PortraitSlot>,
 }
 
 impl BackgroundArt {
-    pub fn load(ctx: &egui::Context) -> Self {
-        let mut portraits = Vec::new();
-        for (id, bytes) in PORTRAITS {
-            let Ok(image) = image::load_from_memory(bytes) else {
-                continue;
-            };
-            let mut image = image.into_rgba8();
-            if image.width().max(image.height()) > PORTRAIT_MAX_SIZE {
-                let scale = PORTRAIT_MAX_SIZE as f32 / image.width().max(image.height()) as f32;
-                let width = ((image.width() as f32 * scale).round() as u32).max(1);
-                let height = ((image.height() as f32 * scale).round() as u32).max(1);
-                image = image::imageops::thumbnail(&image, width, height);
-            }
-            let size = [image.width() as usize, image.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-            let texture = ctx.load_texture(
-                format!("background-art-{id}"),
-                color,
-                egui::TextureOptions::LINEAR,
-            );
-            portraits.push(Portrait {
+    /// Registers embedded portraits without decoding any PNGs upfront.
+    /// Individual textures are decoded lazily on first paint so startup stays fast.
+    pub fn load(_ctx: &egui::Context) -> Self {
+        let portraits = PORTRAITS
+            .iter()
+            .map(|(id, bytes)| PortraitSlot {
                 id: (*id).to_owned(),
-                texture,
-            });
-        }
+                bytes,
+                texture: OnceLock::new(),
+            })
+            .collect();
         Self { portraits }
     }
 
@@ -126,11 +139,12 @@ impl BackgroundArt {
     pub(crate) fn make_solid(&mut self, ctx: &egui::Context, color: egui::Color32, tag: &str) {
         let solid = egui::ColorImage::new([1, 1], vec![color]);
         for (index, entry) in self.portraits.iter_mut().enumerate() {
-            entry.texture = ctx.load_texture(
+            let tex = ctx.load_texture(
                 format!("background-art-{tag}-{index}"),
                 solid.clone(),
                 egui::TextureOptions::LINEAR,
             );
+            entry.texture = OnceLock::from(Some(tex));
         }
     }
 
@@ -142,11 +156,25 @@ impl BackgroundArt {
         self.portraits.len()
     }
 
-    pub fn portrait(&self, index: usize) -> Option<&Portrait> {
+    /// Returns the portrait id at `index` (wrapping) without decoding image bytes.
+    pub fn id(&self, index: usize) -> Option<&str> {
         if self.portraits.is_empty() {
             None
         } else {
-            self.portraits.get(index % self.portraits.len())
+            self.portraits
+                .get(index % self.portraits.len())
+                .map(|slot| slot.id.as_str())
+        }
+    }
+
+    /// Returns the lazily decoded GPU texture for `index` (wrapping).
+    pub fn texture(&self, ctx: &egui::Context, index: usize) -> Option<&egui::TextureHandle> {
+        if self.portraits.is_empty() {
+            None
+        } else {
+            self.portraits
+                .get(index % self.portraits.len())
+                .and_then(|slot| slot.decode_texture(ctx))
         }
     }
 }
@@ -287,8 +315,9 @@ mod tests {
         assert_eq!(art.len(), PORTRAITS.len());
         assert!(art.ids().iter().all(|id| !id.is_empty()));
         assert!(art.index_of(art.ids()[0]).is_some());
-        // Out-of-range indices wrap instead of panicking.
-        assert!(art.portrait(art.len() + 3).is_some());
+        // Out-of-range indices wrap instead of panicking, and lazily decode on demand.
+        assert!(art.id(art.len() + 3).is_some());
+        assert!(art.texture(&ctx, art.len() + 3).is_some());
     }
 
     #[test]

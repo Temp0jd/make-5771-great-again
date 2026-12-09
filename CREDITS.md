@@ -29,9 +29,10 @@
 
 界面中用于运行状态情绪反馈与装饰的 17 张 Q 版表情包以及应用图标，源自 Morimens 社区公开表情素材，沿用原项目非商业同人使用范围。
 
-## 3. 字体（`assets/fonts/NotoSansCJKsc-UI.otf`）
+## 3. 字体（`assets/fonts/`）
 
-- **Noto Sans CJK SC**（Google / Adobe），依据 [SIL Open Font License 1.1](https://scripts.sil.org/OFL) 许可裁剪为仅包含界面所需字形的轻量 UI 子集。
+- **Noto Sans CJK SC**（`NotoSansCJKsc-UI.otf`，Google / Adobe），依据 [SIL Open Font License 1.1](https://scripts.sil.org/OFL) 许可裁剪为仅包含界面所需字形的轻量 UI 子集。
+- **Maa5771 Fallback Box**（`fallback-box.ttf`，736 字节）：本项目自建的最小单字形 `U+25FB` 空心方框回退字体（MIT），用于修正 `epaint 0.35` 关闭默认字体时的字形存在性检测。
 
 ## 4. 核心开源依赖
 

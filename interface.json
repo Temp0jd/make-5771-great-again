@@ -3,7 +3,7 @@
   "name": "Maa5771",
   "label": "Make 5771 Great Again · MAA",
   "title": "忘却前夜 · 守密人行动终端",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "基于 MaaFramework v6 标准 ProjectInterface V2 的《忘却前夜》(Morimens) 视觉自动化资源包。可使用 Maa5771 直接运行，或用 VS Code / MaaPipelineEditor 编辑流程。",
   "controller": [
     {
