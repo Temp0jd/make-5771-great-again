@@ -804,6 +804,10 @@ impl Maa5771App {
                         self.set_toast(LogLevel::Warning, err);
                     }
                 }
+                FlowUiAction::JumpToCropperColor { .. }
+                | FlowUiAction::TestNodeRecognition { .. }
+                | FlowUiAction::TestNodeAction { .. }
+                | FlowUiAction::OpenOcrModelDir { .. } => {}
                 FlowUiAction::Toast(level, msg) => {
                     self.set_toast(level, msg);
                 }
@@ -925,6 +929,7 @@ impl Maa5771App {
                     self.last_run = Some(LastRunSummary { outcome, summary });
                     self.refresh_debug_images();
                 }
+                EngineEvent::RecognitionTested(_) | EngineEvent::ActionTested(_) => {}
                 EngineEvent::Log(entry) => {
                     self.logs.push(entry);
                     if self.logs.len() > MAX_LOG_ENTRIES {
@@ -2464,8 +2469,12 @@ impl Maa5771App {
             .cloned()
             .unwrap_or_else(|| self.paths.root.join("resource").join("base"));
         let mascot = self.mascots.get(ui.ctx(), MascotId::RamonaPoint).clone();
-        let busy = self.run_state.is_busy();
-        let connected = self.connection_state.is_connected();
+        let runtime = flow_ui::FlowRuntimeContext {
+            busy: self.run_state.is_busy(),
+            connected: self.connection_state.is_connected(),
+            runtime_ready: self.runtime_state.is_ready(),
+            has_cached_frame: self.cropper.frame.is_some(),
+        };
         let actions = flow_ui::render_flow_tab(
             ui,
             &mut self.flow_ui,
@@ -2473,8 +2482,7 @@ impl Maa5771App {
             &image_root,
             &bundle_root,
             &self.cropper.existing_images,
-            busy,
-            connected,
+            runtime,
         );
         self.handle_flow_actions(actions);
     }

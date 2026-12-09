@@ -6,6 +6,7 @@ pub mod config;
 pub mod cropper;
 pub mod engine;
 pub mod flow;
+pub mod flow_graph;
 pub mod flow_ui;
 pub mod interface;
 pub mod mascot;

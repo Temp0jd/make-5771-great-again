@@ -12,6 +12,51 @@ use crate::theme::DEFAULT_SKIN_ID;
 
 pub const CONFIG_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceBackend {
+    #[default]
+    Auto,
+    Cpu,
+    DirectMl,
+    WebGpu,
+}
+
+impl InferenceBackend {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Cpu, Self::DirectMl, Self::WebGpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动选择 (Auto)",
+            Self::Cpu => "CPU（最稳妥兼容）",
+            Self::DirectMl => "DirectML（Windows GPU）",
+            Self::WebGpu => "WebGPU（跨平台 GPU）",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "CPU",
+            Self::DirectMl => "DirectML",
+            Self::WebGpu => "WebGPU",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "自动探测可用 GPU，不可用时回退 CPU。",
+            Self::Cpu => "使用 CPU 推理，兼容性最好，速度较慢。",
+            Self::DirectMl => "使用 Windows DirectML GPU 加速。",
+            Self::WebGpu => "使用 WebGPU GPU 加速，支持跨平台。",
+        }
+    }
+
+    pub fn needs_device_id(self) -> bool {
+        matches!(self, Self::DirectMl | Self::WebGpu)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     #[serde(default = "default_version")]
@@ -33,6 +78,12 @@ pub struct UserConfig {
     /// Optional custom path to `runtime/` folder or `MaaFramework.dll` / `libMaaFramework.so`.
     #[serde(default)]
     pub custom_runtime_path: String,
+    /// Inference execution provider; applies when resources are (re)loaded.
+    #[serde(default)]
+    pub inference_backend: InferenceBackend,
+    /// GPU index used by DirectML / WebGPU.
+    #[serde(default)]
+    pub inference_device_id: i32,
     /// Ordered task queue mirroring tasks declared in `interface.json`.
     #[serde(default)]
     pub tasks: Vec<TaskRunConfig>,
@@ -150,6 +201,8 @@ impl Default for UserConfig {
             mouse_override: String::new(),
             keyboard_override: String::new(),
             custom_runtime_path: String::new(),
+            inference_backend: InferenceBackend::default(),
+            inference_device_id: 0,
             tasks: Vec::new(),
             global_options: BTreeMap::new(),
             controller_options: BTreeMap::new(),
@@ -356,6 +409,36 @@ mod tests {
         assert_eq!(loaded.selected_controller, "win32_bg");
         assert!(loaded.ui.dark_mode);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inference_settings_are_backward_compatible_and_roundtrip() {
+        let old: UserConfig = serde_json::from_str(r#"{"selected_controller":"c1"}"#)
+            .expect("old config without inference settings");
+        assert_eq!(old.inference_backend, InferenceBackend::Auto);
+        assert_eq!(old.inference_device_id, 0);
+
+        for backend in InferenceBackend::ALL {
+            let cfg = UserConfig {
+                inference_backend: *backend,
+                inference_device_id: 2,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).expect("serialize");
+            let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+            assert_eq!(value["inference_device_id"], 2);
+            let loaded: UserConfig = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(loaded.inference_backend, *backend);
+            assert_eq!(loaded.inference_device_id, 2);
+        }
+        assert_eq!(InferenceBackend::default(), InferenceBackend::Auto);
+        assert!(InferenceBackend::DirectMl.needs_device_id());
+        assert!(InferenceBackend::WebGpu.needs_device_id());
+        assert!(!InferenceBackend::Auto.needs_device_id());
+        assert!(!InferenceBackend::Cpu.needs_device_id());
+        assert_eq!(InferenceBackend::Cpu.short_label(), "CPU");
+        assert_eq!(InferenceBackend::Auto.label(), "自动选择 (Auto)");
+        assert!(!InferenceBackend::WebGpu.description().is_empty());
     }
 
     #[test]

@@ -272,6 +272,20 @@ pub enum RecognitionDraft {
         threshold: Option<f64>,
         roi: Option<[i32; 4]>,
         only_rec: bool,
+        condition: String,
+        color_filter: String,
+        replace: Vec<(String, String)>,
+        model: String,
+        engine: String,
+        extra: Map<String, Value>,
+    },
+    And {
+        all_of: Vec<Value>,
+        box_index: Option<i32>,
+        extra: Map<String, Value>,
+    },
+    Or {
+        any_of: Vec<Value>,
         extra: Map<String, Value>,
     },
     ColorMatch {
@@ -296,6 +310,8 @@ impl RecognitionDraft {
             Self::TemplateMatch { .. } => "TemplateMatch",
             Self::Ocr { .. } => "OCR",
             Self::ColorMatch { .. } => "ColorMatch",
+            Self::And { .. } => "And",
+            Self::Or { .. } => "Or",
             Self::CustomRaw { kind, .. } => kind.as_str(),
         }
     }
@@ -306,6 +322,8 @@ impl RecognitionDraft {
             Self::TemplateMatch { .. } => "找图匹配（TemplateMatch）".to_owned(),
             Self::Ocr { .. } => "文字识别（OCR）".to_owned(),
             Self::ColorMatch { .. } => "颜色匹配（ColorMatch）".to_owned(),
+            Self::And { .. } => "全部满足（And）".to_owned(),
+            Self::Or { .. } => "任一满足（Or）".to_owned(),
             Self::CustomRaw { kind, .. } => format!("高级识别（{kind}）"),
         }
     }
@@ -316,6 +334,7 @@ impl RecognitionDraft {
             | Self::TemplateMatch { roi, .. }
             | Self::Ocr { roi, .. }
             | Self::ColorMatch { roi, .. } => *roi,
+            Self::And { .. } | Self::Or { .. } => None,
             Self::CustomRaw { .. } => None,
         }
     }
@@ -342,6 +361,20 @@ impl RecognitionDraft {
                 threshold: Some(0.30),
                 roi: prev_roi,
                 only_rec: false,
+                condition: String::new(),
+                color_filter: String::new(),
+                replace: Vec::new(),
+                model: String::new(),
+                engine: String::new(),
+                extra: Map::new(),
+            },
+            "And" => Self::And {
+                all_of: vec![Value::String(default_template.to_owned())],
+                box_index: None,
+                extra: Map::new(),
+            },
+            "Or" => Self::Or {
+                any_of: vec![Value::String(default_template.to_owned())],
                 extra: Map::new(),
             },
             "ColorMatch" => Self::ColorMatch {
@@ -380,6 +413,8 @@ impl RecognitionDraft {
                     .unwrap_or("任意文字");
                 format!("识字「{first}」")
             }
+            Self::And { all_of, .. } => format!("全部满足 {} 项", all_of.len()),
+            Self::Or { any_of, .. } => format!("任一满足 {} 项", any_of.len()),
             Self::ColorMatch { method, count, .. } => {
                 let space = match method {
                     40 => "HSV",
@@ -443,6 +478,11 @@ impl RecognitionDraft {
                 threshold,
                 roi,
                 only_rec,
+                condition,
+                color_filter,
+                replace,
+                model,
+                engine,
                 extra,
             } => {
                 let mut param = extra.clone();
@@ -471,6 +511,24 @@ impl RecognitionDraft {
                 }
                 if *only_rec {
                     param.insert("only_rec".into(), Value::Bool(true));
+                }
+                if !condition.trim().is_empty() {
+                    param.insert("condition".into(), Value::String(condition.clone()));
+                }
+                if !color_filter.trim().is_empty() {
+                    param.insert("color_filter".into(), Value::String(color_filter.clone()));
+                }
+                if !replace.is_empty() {
+                    param.insert(
+                        "replace".into(),
+                        Value::Array(replace.iter().map(|(a, b)| json!([a, b])).collect()),
+                    );
+                }
+                if !model.trim().is_empty() {
+                    param.insert("model".into(), Value::String(model.clone()));
+                }
+                if engine == "WeChatOCR" {
+                    param.insert("engine".into(), Value::String(engine.clone()));
                 }
                 build_typed_obj("OCR", param)
             }
@@ -507,10 +565,73 @@ impl RecognitionDraft {
                 }
                 build_typed_obj("ColorMatch", param)
             }
+            Self::And {
+                all_of,
+                box_index,
+                extra,
+            } => {
+                let mut param = extra.clone();
+                param.insert("all_of".into(), Value::Array(all_of.clone()));
+                if let Some(index) = box_index {
+                    param.insert("box_index".into(), json!(index));
+                }
+                build_typed_obj("And", param)
+            }
+            Self::Or { any_of, extra } => {
+                let mut param = extra.clone();
+                param.insert("any_of".into(), Value::Array(any_of.clone()));
+                build_typed_obj("Or", param)
+            }
             Self::CustomRaw { raw, .. } => raw.clone(),
         }
     }
+
+    fn referenced_templates(&self) -> Vec<String> {
+        match self {
+            Self::TemplateMatch { templates, .. } => templates
+                .iter()
+                .map(|s| s.trim().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Self::And { all_of, .. } => all_of
+                .iter()
+                .flat_map(inline_recognition_templates)
+                .collect(),
+            Self::Or { any_of, .. } => any_of
+                .iter()
+                .flat_map(inline_recognition_templates)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn rewrite_node_ref(&mut self, old_name: &str, new_name: &str) {
+        match self {
+            Self::And { all_of, .. } => {
+                for item in all_of {
+                    rewrite_inline_recognition(item, old_name, new_name);
+                }
+            }
+            Self::Or { any_of, .. } => {
+                for item in any_of {
+                    rewrite_inline_recognition(item, old_name, new_name);
+                }
+            }
+            Self::Ocr { color_filter, .. } if color_filter == old_name => {
+                *color_filter = new_name.to_owned();
+            }
+            _ => {}
+        }
+    }
 }
+
+/// Point selection methods supported by Click and Scroll.
+pub const POINT_METHODS: &[(&str, &str)] = &[
+    ("Gaussian", "中心附近概率更高"),
+    ("Uniform", "矩形内均匀随机"),
+    ("UniformInset", "内缩四分之一后均匀随机"),
+    ("Center", "矩形中心"),
+];
 
 /// Supported visual action editors plus lossless raw fallback.
 #[derive(Debug, Clone)]
@@ -519,6 +640,7 @@ pub enum ActionDraft {
     Click {
         target: TargetDraft,
         target_offset: Option<[i32; 4]>,
+        target_method: Option<String>,
         extra: Map<String, Value>,
     },
     LongPress {
@@ -542,6 +664,31 @@ pub enum ActionDraft {
         extra: Map<String, Value>,
     },
     StopTask,
+    StartApp {
+        package: String,
+        extra: Map<String, Value>,
+    },
+    StopApp {
+        package: String,
+        extra: Map<String, Value>,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+        target: TargetDraft,
+        target_offset: Option<[i32; 4]>,
+        target_method: Option<String>,
+        extra: Map<String, Value>,
+    },
+    MultiSwipe {
+        swipes: Vec<Value>,
+        extra: Map<String, Value>,
+    },
+    BindTarget {
+        win32: Option<Value>,
+        bind_timeout: Option<u32>,
+        extra: Map<String, Value>,
+    },
     CustomRaw {
         kind: String,
         raw: Value,
@@ -558,6 +705,11 @@ impl ActionDraft {
             Self::ClickKey { .. } => "ClickKey",
             Self::InputText { .. } => "InputText",
             Self::StopTask => "StopTask",
+            Self::StartApp { .. } => "StartApp",
+            Self::StopApp { .. } => "StopApp",
+            Self::Scroll { .. } => "Scroll",
+            Self::MultiSwipe { .. } => "MultiSwipe",
+            Self::BindTarget { .. } => "BindTarget",
             Self::CustomRaw { kind, .. } => kind.as_str(),
         }
     }
@@ -571,6 +723,11 @@ impl ActionDraft {
             Self::ClickKey { .. } => "按键（ClickKey）".to_owned(),
             Self::InputText { .. } => "输入文字（InputText）".to_owned(),
             Self::StopTask => "停止任务（StopTask）".to_owned(),
+            Self::StartApp { .. } => "启动应用（StartApp）".to_owned(),
+            Self::StopApp { .. } => "停止应用（StopApp）".to_owned(),
+            Self::Scroll { .. } => "滚动（Scroll）".to_owned(),
+            Self::MultiSwipe { .. } => "多段滑动（MultiSwipe）".to_owned(),
+            Self::BindTarget { .. } => "绑定目标（BindTarget）".to_owned(),
             Self::CustomRaw { kind, .. } => format!("高级动作（{kind}）"),
         }
     }
@@ -580,7 +737,9 @@ impl ActionDraft {
             return;
         }
         let prev_target = match self {
-            Self::Click { target, .. } | Self::LongPress { target, .. } => Some(target.clone()),
+            Self::Click { target, .. }
+            | Self::LongPress { target, .. }
+            | Self::Scroll { target, .. } => Some(target.clone()),
             _ => None,
         };
         *self = match target_kind {
@@ -588,6 +747,7 @@ impl ActionDraft {
             "Click" => Self::Click {
                 target: prev_target.unwrap_or(TargetDraft::SelfMatch),
                 target_offset: None,
+                target_method: None,
                 extra: Map::new(),
             },
             "LongPress" => Self::LongPress {
@@ -611,6 +771,31 @@ impl ActionDraft {
                 extra: Map::new(),
             },
             "StopTask" => Self::StopTask,
+            "StartApp" => Self::StartApp {
+                package: String::new(),
+                extra: Map::new(),
+            },
+            "StopApp" => Self::StopApp {
+                package: String::new(),
+                extra: Map::new(),
+            },
+            "Scroll" => Self::Scroll {
+                dx: 0,
+                dy: 0,
+                target: prev_target.unwrap_or(TargetDraft::SelfMatch),
+                target_offset: None,
+                target_method: None,
+                extra: Map::new(),
+            },
+            "MultiSwipe" => Self::MultiSwipe {
+                swipes: Vec::new(),
+                extra: Map::new(),
+            },
+            "BindTarget" => Self::BindTarget {
+                win32: None,
+                bind_timeout: None,
+                extra: Map::new(),
+            },
             _ => return,
         };
     }
@@ -642,6 +827,16 @@ impl ActionDraft {
                 }
             }
             Self::StopTask => "停止任务".to_owned(),
+            Self::StartApp { package, .. } | Self::StopApp { package, .. } => {
+                if package.is_empty() {
+                    "未填写应用包名".to_owned()
+                } else {
+                    format!("应用 {package}")
+                }
+            }
+            Self::Scroll { dx, dy, .. } => format!("滚动 ({dx},{dy})"),
+            Self::MultiSwipe { swipes, .. } => format!("多段滑动 {} 段", swipes.len()),
+            Self::BindTarget { .. } => "绑定目标".to_owned(),
             Self::CustomRaw { kind, .. } => format!("高级:{kind}"),
         }
     }
@@ -652,6 +847,7 @@ impl ActionDraft {
             Self::Click {
                 target,
                 target_offset,
+                target_method,
                 extra,
             } => {
                 let mut param = extra.clone();
@@ -660,6 +856,9 @@ impl ActionDraft {
                 }
                 if let Some(off) = target_offset {
                     param.insert("target_offset".into(), rect_to_value(*off));
+                }
+                if let Some(method) = target_method.as_deref().filter(|m| !m.is_empty()) {
+                    param.insert("target_method".into(), Value::String(method.to_owned()));
                 }
                 build_typed_obj("Click", param)
             }
@@ -712,6 +911,52 @@ impl ActionDraft {
                 build_typed_obj("InputText", param)
             }
             Self::StopTask => build_typed_obj("StopTask", Map::new()),
+            Self::StartApp { package, extra } | Self::StopApp { package, extra } => {
+                let mut param = extra.clone();
+                param.insert("package".into(), Value::String(package.clone()));
+                build_typed_obj(self.kind_id(), param)
+            }
+            Self::Scroll {
+                dx,
+                dy,
+                target,
+                target_offset,
+                target_method,
+                extra,
+            } => {
+                let mut param = extra.clone();
+                if *target != TargetDraft::SelfMatch {
+                    param.insert("target".into(), target.to_value());
+                }
+                if let Some(off) = target_offset {
+                    param.insert("target_offset".into(), rect_to_value(*off));
+                }
+                if let Some(method) = target_method.as_deref().filter(|m| !m.is_empty()) {
+                    param.insert("target_method".into(), Value::String(method.to_owned()));
+                }
+                param.insert("dx".into(), json!(dx));
+                param.insert("dy".into(), json!(dy));
+                build_typed_obj("Scroll", param)
+            }
+            Self::MultiSwipe { swipes, extra } => {
+                let mut param = extra.clone();
+                param.insert("swipes".into(), Value::Array(swipes.clone()));
+                build_typed_obj("MultiSwipe", param)
+            }
+            Self::BindTarget {
+                win32,
+                bind_timeout,
+                extra,
+            } => {
+                let mut param = extra.clone();
+                if let Some(win32) = win32 {
+                    param.insert("win32".into(), win32.clone());
+                }
+                if let Some(timeout) = bind_timeout {
+                    param.insert("bind_timeout".into(), json!(timeout));
+                }
+                build_typed_obj("BindTarget", param)
+            }
             Self::CustomRaw { raw, .. } => raw.clone(),
         }
     }
@@ -725,7 +970,9 @@ impl ActionDraft {
             }
         };
         match self {
-            Self::Click { target, .. } | Self::LongPress { target, .. } => patch(target),
+            Self::Click { target, .. }
+            | Self::LongPress { target, .. }
+            | Self::Scroll { target, .. } => patch(target),
             Self::Swipe { begin, end, .. } => {
                 patch(begin);
                 patch(end);
@@ -852,12 +1099,17 @@ pub struct NodeDraft {
     pub post_delay: Option<u32>,
     pub timeout: Option<u32>,
     pub rate_limit: Option<u32>,
+    pub max_hit: Option<u32>,
+    pub repeat: Option<u32>,
+    pub repeat_delay: Option<u32>,
+    pub pre_wait_freezes_ms: Option<u32>,
+    pub pre_wait_freezes_extra: Map<String, Value>,
     pub post_wait_freezes_ms: Option<u32>,
     pub post_wait_freezes_extra: Map<String, Value>,
     pub next: Vec<NextTarget>,
     pub explicit_empty_next: bool,
     pub on_error: Vec<NextTarget>,
-    /// Preserved unknown/advanced node properties (`interrupt`, `focus`, `attach`, `repeat`, etc.).
+    /// Preserved unknown/advanced node properties (`interrupt`, `focus`, `attach`, etc.).
     pub extra: Map<String, Value>,
 }
 
@@ -910,6 +1162,10 @@ impl NodeDraft {
             "post_delay",
             "timeout",
             "rate_limit",
+            "max_hit",
+            "repeat",
+            "repeat_delay",
+            "pre_wait_freezes",
             "post_wait_freezes",
             "next",
             "on_error",
@@ -924,7 +1180,11 @@ impl NodeDraft {
         let post_delay = obj.get("post_delay").and_then(val_to_u32);
         let timeout = obj.get("timeout").and_then(val_to_u32);
         let rate_limit = obj.get("rate_limit").and_then(val_to_u32);
-
+        let max_hit = obj.get("max_hit").and_then(val_to_u32);
+        let repeat = obj.get("repeat").and_then(val_to_u32);
+        let repeat_delay = obj.get("repeat_delay").and_then(val_to_u32);
+        let (pre_wait_freezes_ms, pre_wait_freezes_extra) =
+            parse_wait_freezes(obj.get("pre_wait_freezes"));
         let (post_wait_freezes_ms, post_wait_freezes_extra) = match obj.get("post_wait_freezes") {
             Some(Value::Number(n)) => (n.as_u64().map(|v| v as u32), Map::new()),
             Some(Value::Object(m)) => {
@@ -951,6 +1211,11 @@ impl NodeDraft {
             post_delay,
             timeout,
             rate_limit,
+            max_hit,
+            repeat,
+            repeat_delay,
+            pre_wait_freezes_ms,
+            pre_wait_freezes_extra,
             post_wait_freezes_ms,
             post_wait_freezes_extra,
             next,
@@ -986,6 +1251,22 @@ impl NodeDraft {
         if let Some(ms) = self.rate_limit {
             obj.insert("rate_limit".into(), json!(ms));
         }
+        if let Some(ms) = self.max_hit {
+            obj.insert("max_hit".into(), json!(ms));
+        }
+        if let Some(count) = self.repeat {
+            obj.insert("repeat".into(), json!(count));
+        }
+        if let Some(ms) = self.repeat_delay {
+            obj.insert("repeat_delay".into(), json!(ms));
+        }
+        if let Some(ms) = self.pre_wait_freezes_ms
+            && ms > 0
+        {
+            let mut wf = self.pre_wait_freezes_extra.clone();
+            wf.insert("time".into(), json!(ms));
+            obj.insert("pre_wait_freezes".into(), Value::Object(wf));
+        }
         if let Some(ms) = self.post_wait_freezes_ms
             && ms > 0
         {
@@ -1011,15 +1292,34 @@ impl NodeDraft {
         Value::Object(obj)
     }
 
+    /// Recognition type and parameter object for standalone test payloads.
+    pub fn recognition_type_and_param(&self) -> (String, String) {
+        let value = self.recognition.to_value();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(self.recognition.kind_id())
+            .to_owned();
+        let param = value.get("param").cloned().unwrap_or_else(|| json!({}));
+        let text = serde_json::to_string(&param).unwrap_or_else(|_| "{}".to_owned());
+        (kind, text)
+    }
+
+    /// Action type and parameter object for standalone test payloads.
+    pub fn action_type_and_param(&self) -> (String, String) {
+        let value = self.action.to_value();
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(self.action.kind_id())
+            .to_owned();
+        let param = value.get("param").cloned().unwrap_or_else(|| json!({}));
+        let text = serde_json::to_string(&param).unwrap_or_else(|_| "{}".to_owned());
+        (kind, text)
+    }
+
     pub fn referenced_templates(&self) -> Vec<String> {
-        match &self.recognition {
-            RecognitionDraft::TemplateMatch { templates, .. } => templates
-                .iter()
-                .map(|s| s.trim().replace('\\', "/"))
-                .filter(|s| !s.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        }
+        self.recognition.referenced_templates()
     }
 }
 
@@ -1054,6 +1354,432 @@ impl PipelineFileDraft {
         serde_json::to_string_pretty(&Value::Object(root))
             .map(|s| format!("{s}\n"))
             .map_err(|err| format!("序列化 {} 失败：{err}", self.rel_path))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionKindDraft {
+    Select,
+    Switch,
+    Checkbox,
+    Input,
+}
+
+impl OptionKindDraft {
+    pub const ALL: [Self; 4] = [Self::Select, Self::Switch, Self::Checkbox, Self::Input];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Switch => "switch",
+            Self::Checkbox => "checkbox",
+            Self::Input => "input",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "select" => Some(Self::Select),
+            "switch" => Some(Self::Switch),
+            "checkbox" => Some(Self::Checkbox),
+            "input" => Some(Self::Input),
+            _ => None,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Select => "单选",
+            Self::Switch => "开关",
+            Self::Checkbox => "多选",
+            Self::Input => "输入",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionCaseDraft {
+    pub name: String,
+    pub label: String,
+    pub description: String,
+    pub pipeline_override_json: String,
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionInputDraft {
+    pub name: String,
+    pub label: String,
+    pub description: String,
+    pub default: String,
+    pub pipeline_type: String,
+    pub verify: String,
+    pub pattern_msg: String,
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionDraft {
+    pub name: String,
+    pub kind: OptionKindDraft,
+    pub label: String,
+    pub description: String,
+    pub default_case: String,
+    pub default_cases: Vec<String>,
+    pub cases: Vec<OptionCaseDraft>,
+    pub inputs: Vec<OptionInputDraft>,
+    pub pipeline_override_json: String,
+    pub extra: Map<String, Value>,
+}
+
+impl OptionCaseDraft {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        let obj = value.as_object().ok_or("选项 case 必须是对象")?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        validate_option_identifier(&name)?;
+        let mut extra = obj.clone();
+        for key in ["name", "label", "description", "pipeline_override"] {
+            extra.remove(key);
+        }
+        let pipeline_override_json = obj
+            .get("pipeline_override")
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| format!("序列化 pipeline_override 失败：{err}"))?
+            .unwrap_or_else(|| "{}".to_owned());
+        Ok(Self {
+            name,
+            label: obj
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            pipeline_override_json,
+            extra,
+        })
+    }
+
+    fn to_value(&self) -> Result<Value, String> {
+        validate_option_identifier(&self.name)?;
+        let mut obj = self.extra.clone();
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        insert_optional_string(&mut obj, "label", &self.label);
+        insert_optional_string(&mut obj, "description", &self.description);
+        obj.insert(
+            "pipeline_override".into(),
+            parse_json_object(&self.pipeline_override_json)?,
+        );
+        Ok(Value::Object(obj))
+    }
+}
+
+impl OptionInputDraft {
+    fn from_value(value: &Value) -> Result<Self, String> {
+        let obj = value.as_object().ok_or("选项 input 必须是对象")?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        validate_option_identifier(&name)?;
+        let mut extra = obj.clone();
+        for key in [
+            "name",
+            "label",
+            "description",
+            "default",
+            "pipeline_type",
+            "verify",
+            "pattern_msg",
+        ] {
+            extra.remove(key);
+        }
+        Ok(Self {
+            name,
+            label: obj
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            default: obj
+                .get("default")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            pipeline_type: obj
+                .get("pipeline_type")
+                .and_then(Value::as_str)
+                .unwrap_or("string")
+                .to_owned(),
+            verify: obj
+                .get("verify")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            pattern_msg: obj
+                .get("pattern_msg")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            extra,
+        })
+    }
+
+    fn to_value(&self) -> Result<Value, String> {
+        validate_option_identifier(&self.name)?;
+        let regex = compile_regex(&self.verify)?;
+        if !matches!(self.pipeline_type.as_str(), "string" | "int" | "bool") {
+            return Err(format!("输入「{}」的 pipeline_type 无效", self.name));
+        }
+        let mut obj = self.extra.clone();
+        obj.insert("name".into(), Value::String(self.name.clone()));
+        insert_optional_string(&mut obj, "label", &self.label);
+        insert_optional_string(&mut obj, "description", &self.description);
+        if !self.default.is_empty() {
+            obj.insert("default".into(), Value::String(self.default.clone()));
+        }
+        obj.insert(
+            "pipeline_type".into(),
+            Value::String(self.pipeline_type.clone()),
+        );
+        if !self.verify.is_empty() {
+            obj.insert("verify".into(), Value::String(regex.as_str().to_owned()));
+        }
+        insert_optional_string(&mut obj, "pattern_msg", &self.pattern_msg);
+        Ok(Value::Object(obj))
+    }
+}
+
+impl OptionDraft {
+    fn from_value(name: String, value: &Value) -> Result<Self, String> {
+        let obj = value.as_object().ok_or("option 定义必须是对象")?;
+        let kind =
+            OptionKindDraft::from_str(obj.get("type").and_then(Value::as_str).unwrap_or_default())
+                .ok_or_else(|| format!("选项「{name}」类型暂不支持编辑"))?;
+        let mut extra = obj.clone();
+        for key in [
+            "type",
+            "label",
+            "description",
+            "default_case",
+            "cases",
+            "inputs",
+            "pipeline_override",
+        ] {
+            extra.remove(key);
+        }
+        let cases = match obj.get("cases") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(OptionCaseDraft::from_value)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => Vec::new(),
+        };
+        let inputs = match obj.get("inputs") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(OptionInputDraft::from_value)
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => Vec::new(),
+        };
+        let (default_case, default_cases) = match obj.get("default_case") {
+            Some(Value::Array(items)) => (
+                String::new(),
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            Some(Value::String(s)) => (s.clone(), Vec::new()),
+            _ => (String::new(), Vec::new()),
+        };
+        let pipeline_override_json = obj
+            .get("pipeline_override")
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| format!("序列化 pipeline_override 失败：{err}"))?
+            .unwrap_or_else(|| "{}".to_owned());
+        Ok(Self {
+            name,
+            kind,
+            label: obj
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            description: obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            default_case,
+            default_cases,
+            cases,
+            inputs,
+            pipeline_override_json,
+            extra,
+        })
+    }
+
+    fn to_value(&self) -> Result<Value, String> {
+        validate_option_identifier(&self.name)?;
+        let override_obj = parse_json_object(&self.pipeline_override_json)?;
+        if self.kind != OptionKindDraft::Input
+            && override_obj.as_object().is_some_and(|o| !o.is_empty())
+        {
+            return Err("仅 input 类型选项支持顶层 pipeline_override".to_owned());
+        }
+        let mut obj = self.extra.clone();
+        obj.insert("type".into(), Value::String(self.kind.as_str().to_owned()));
+        insert_optional_string(&mut obj, "label", &self.label);
+        insert_optional_string(&mut obj, "description", &self.description);
+        if self.kind == OptionKindDraft::Input {
+            obj.insert("pipeline_override".into(), override_obj);
+            let inputs = self
+                .inputs
+                .iter()
+                .map(OptionInputDraft::to_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            obj.insert("inputs".into(), Value::Array(inputs));
+        } else {
+            let cases = self
+                .cases
+                .iter()
+                .map(OptionCaseDraft::to_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            obj.insert("cases".into(), Value::Array(cases));
+            if self.kind == OptionKindDraft::Checkbox {
+                obj.insert("default_case".into(), json!(self.default_cases));
+            } else if !self.default_case.is_empty() {
+                obj.insert(
+                    "default_case".into(),
+                    Value::String(self.default_case.clone()),
+                );
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+fn insert_optional_string(obj: &mut Map<String, Value>, key: &str, value: &str) {
+    if !value.trim().is_empty() {
+        obj.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
+}
+
+fn validate_option_identifier(name: &str) -> Result<(), String> {
+    let regex = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+        .map_err(|err| format!("标识符校验器错误：{err}"))?;
+    if regex.is_match(name) {
+        Ok(())
+    } else {
+        Err(format!("「{name}」不是有效的标识符"))
+    }
+}
+
+fn compile_regex(pattern: &str) -> Result<regex::Regex, String> {
+    regex::Regex::new(pattern).map_err(|err| format!("正则表达式无效：{err}"))
+}
+
+fn parse_json_object(text: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(text).map_err(|err| format!("JSON 对象无效：{err}"))?;
+    if !value.is_object() {
+        return Err("pipeline_override 必须是 JSON 对象".to_owned());
+    }
+    Ok(value)
+}
+
+/// Bounded workspace snapshot history. Discrete edits start a new undo boundary;
+/// repeated coalesced edits with the same key share the oldest boundary.
+pub const MAX_UNDO_STEPS: usize = 50;
+
+#[derive(Debug, Clone, Default)]
+pub struct FlowHistory {
+    undo_stack: Vec<FlowWorkspace>,
+    redo_stack: Vec<FlowWorkspace>,
+    coalesce_key: Option<String>,
+}
+
+impl FlowHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.break_coalesce();
+    }
+
+    pub fn record_discrete(&mut self, before: &FlowWorkspace) {
+        self.push(before);
+        self.coalesce_key = None;
+    }
+
+    pub fn record_coalesced(&mut self, key: &str, before: &FlowWorkspace) {
+        if self.coalesce_key.as_deref() == Some(key) {
+            return;
+        }
+        self.push(before);
+        self.coalesce_key = Some(key.to_owned());
+    }
+
+    fn push(&mut self, before: &FlowWorkspace) {
+        self.undo_stack.push(before.clone());
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn break_coalesce(&mut self) {
+        self.coalesce_key = None;
+    }
+
+    pub fn undo(&mut self, current: &FlowWorkspace) -> Option<FlowWorkspace> {
+        let previous = self.undo_stack.pop()?;
+        self.redo_stack.push(current.clone());
+        self.break_coalesce();
+        Some(previous)
+    }
+
+    pub fn redo(&mut self, current: &FlowWorkspace) -> Option<FlowWorkspace> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(current.clone());
+        self.break_coalesce();
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
     }
 }
 
@@ -1293,6 +2019,131 @@ impl FlowWorkspace {
             .collect()
     }
 
+    pub fn list_option_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .interface_doc
+            .get("option")
+            .and_then(Value::as_object)
+            .map(|options| options.keys().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    pub fn get_option_draft(&self, name: &str) -> Result<Option<OptionDraft>, String> {
+        let Some(options) = self.interface_doc.get("option").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        options
+            .get(name)
+            .map(|value| OptionDraft::from_value(name.to_owned(), value))
+            .transpose()
+    }
+
+    pub fn upsert_option_draft(&mut self, draft: &OptionDraft) -> Result<(), String> {
+        let value = draft.to_value()?;
+        let options = self
+            .interface_doc
+            .entry("option".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let obj = options
+            .as_object_mut()
+            .ok_or("interface.json 的 option 必须是对象")?;
+        obj.insert(draft.name.clone(), value);
+        self.interface_dirty = true;
+        Ok(())
+    }
+
+    pub fn delete_option(&mut self, name: &str) -> bool {
+        let mut removed = false;
+        if let Some(options) = self
+            .interface_doc
+            .get_mut("option")
+            .and_then(Value::as_object_mut)
+        {
+            removed = options.remove(name).is_some();
+        }
+        let mut changed = removed;
+        for task in &mut self.tasks {
+            if remove_option_name(
+                task.extra
+                    .entry("option".to_owned())
+                    .or_insert_with(|| json!([])),
+                name,
+            ) {
+                changed = true;
+            }
+        }
+        if remove_option_name(
+            self.interface_doc
+                .entry("global_option".to_owned())
+                .or_insert_with(|| json!([])),
+            name,
+        ) {
+            changed = true;
+        }
+        if changed {
+            self.interface_dirty = true;
+        }
+        removed
+    }
+
+    pub fn task_options(&self, task_idx: usize) -> Vec<String> {
+        self.tasks
+            .get(task_idx)
+            .and_then(|task| task.extra.get("option"))
+            .map(option_names)
+            .unwrap_or_default()
+    }
+
+    pub fn set_task_option_attached(
+        &mut self,
+        task_idx: usize,
+        option_name: &str,
+        attached: bool,
+    ) -> bool {
+        if self.get_option_draft(option_name).ok().flatten().is_none() {
+            return false;
+        }
+        let Some(task) = self.tasks.get_mut(task_idx) else {
+            return false;
+        };
+        let value = task
+            .extra
+            .entry("option".to_owned())
+            .or_insert_with(|| json!([]));
+        if update_option_attachment(value, option_name, attached) {
+            self.interface_dirty = true;
+        }
+        true
+    }
+
+    pub fn global_options(&self) -> Vec<String> {
+        self.interface_doc
+            .get("global_option")
+            .map(option_names)
+            .unwrap_or_default()
+    }
+
+    pub fn set_global_option_attached(&mut self, option_name: &str, attached: bool) {
+        let value = self
+            .interface_doc
+            .entry("global_option".to_owned())
+            .or_insert_with(|| json!([]));
+        if update_option_attachment(value, option_name, attached) {
+            self.interface_dirty = true;
+        }
+    }
+
+    /// Builds a standard pipeline override snippet targeting one recognition field.
+    pub fn build_simple_override_snippet(node_name: &str, field: &str, value: Value) -> String {
+        let override_value = match field {
+            "recognition" | "action" | "next" | "on_error" => json!(value),
+            _ => json!({ "recognition": { field: value } }),
+        };
+        json!({ node_name: override_value }).to_string()
+    }
+
     pub fn ensure_group(&mut self, name: &str, label: &str, description: &str) {
         if self.groups.iter().any(|g| g.name == name) {
             return;
@@ -1433,6 +2284,7 @@ impl FlowWorkspace {
                 for item in &mut cloned.on_error {
                     item.rewrite_node_name(from, to);
                 }
+                cloned.recognition.rewrite_node_ref(from, to);
                 cloned.action.rewrite_node_ref(from, to);
             }
             self.node_file.insert(new_name.clone(), file_rel.clone());
@@ -1701,6 +2553,11 @@ impl FlowWorkspace {
                         changed = true;
                     }
                 }
+                let before = format!("{:?}", node.recognition);
+                node.recognition.rewrite_node_ref(old_name, new_name);
+                if format!("{:?}", node.recognition) != before {
+                    changed = true;
+                }
                 let before = format!("{:?}", node.action);
                 node.action.rewrite_node_ref(old_name, new_name);
                 if format!("{:?}", node.action) != before {
@@ -1848,6 +2705,18 @@ impl FlowWorkspace {
         roi: Option<[i32; 4]>,
         threshold: f64,
     ) -> bool {
+        self.apply_cropped_template_with_mask(node_name, rel_path, roi, threshold, None)
+    }
+
+    /// Applies a cropped template, optionally setting or preserving its green mask.
+    pub fn apply_cropped_template_with_mask(
+        &mut self,
+        node_name: &str,
+        rel_path: &str,
+        roi: Option<[i32; 4]>,
+        threshold: f64,
+        green_mask: Option<bool>,
+    ) -> bool {
         let Some(node) = self.node_mut(node_name) else {
             return false;
         };
@@ -1857,6 +2726,7 @@ impl FlowWorkspace {
                 templates,
                 threshold: th,
                 roi: node_roi,
+                green_mask: mask,
                 ..
             } => {
                 if templates.is_empty() {
@@ -1868,17 +2738,47 @@ impl FlowWorkspace {
                 if let Some(r) = roi {
                     *node_roi = Some(r);
                 }
+                if let Some(enabled) = green_mask {
+                    *mask = enabled;
+                }
             }
             _ => {
                 node.recognition = RecognitionDraft::TemplateMatch {
                     templates: vec![norm],
                     threshold: round2(threshold.clamp(0.01, 1.0)),
                     roi,
-                    green_mask: false,
+                    green_mask: green_mask.unwrap_or(false),
                     extra: Map::new(),
                 };
             }
         }
+        true
+    }
+
+    /// Replaces a node recognition with a ColorMatch selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_color_match(
+        &mut self,
+        node_name: &str,
+        method: i32,
+        lower: Vec<i32>,
+        upper: Vec<i32>,
+        count: u32,
+        roi: Option<[i32; 4]>,
+        connected: bool,
+    ) -> bool {
+        let Some(node) = self.node_mut(node_name) else {
+            return false;
+        };
+        node.recognition = RecognitionDraft::ColorMatch {
+            method,
+            lower,
+            upper,
+            count,
+            roi,
+            connected,
+            extra: Map::new(),
+        };
         true
     }
 
@@ -1902,6 +2802,7 @@ impl FlowWorkspace {
     }
 
     /// Validates `tasks[task_idx]` and returns actionable diagnostics.
+    #[allow(clippy::single_match)]
     pub fn validate_task(
         &self,
         task_idx: usize,
@@ -1927,7 +2828,7 @@ impl FlowWorkspace {
         }
 
         let reachable = self.task_reachable_nodes(task_idx);
-        let mut has_ocr = false;
+        let mut ocr_uses: Vec<(String, bool, String)> = Vec::new();
 
         for name in &reachable {
             let Some(node) = self.node(name) else {
@@ -1970,11 +2871,16 @@ impl FlowWorkspace {
                         }
                     }
                 }
-                RecognitionDraft::Ocr { .. } => {
-                    has_ocr = true;
-                }
                 _ => {}
             }
+            collect_ocr_uses(&node.recognition, &mut ocr_uses);
+            let mut visited_ocr_refs = BTreeSet::new();
+            self.collect_ocr_reference_nodes(
+                &node.recognition,
+                &mut visited_ocr_refs,
+                &mut ocr_uses,
+            );
+            self.validate_inline_recognition(&node.recognition, name, &mut out);
 
             for target in node.next.iter().chain(node.on_error.iter()) {
                 if let Some(target_name) = target.referenced_node()
@@ -1993,16 +2899,133 @@ impl FlowWorkspace {
             }
         }
 
-        if has_ocr && !bundle_root.join("model").join("ocr").is_dir() {
-            out.push(FlowDiagnostic {
-                level: DiagnosticLevel::Warning,
-                message: "当前流程包含 OCR 文字识别节点，但未检测到 resource/base/model/ocr/ 模型目录，运行时需先放入 PaddleOCR 模型文件。".to_owned(),
-                node_name: None,
-                missing_template: None,
-            });
-        }
+        validate_ocr_models(bundle_root, &ocr_uses, &mut out);
 
         out
+    }
+
+    fn collect_ocr_reference_nodes(
+        &self,
+        recognition: &RecognitionDraft,
+        visited: &mut BTreeSet<String>,
+        uses: &mut Vec<(String, bool, String)>,
+    ) {
+        let items: &[Value] = match recognition {
+            RecognitionDraft::And { all_of, .. } => all_of,
+            RecognitionDraft::Or { any_of, .. } => any_of,
+            _ => return,
+        };
+        for item in items {
+            if let Some(name) = item.as_str() {
+                if visited.insert(name.to_owned())
+                    && let Some(node) = self.node(name)
+                {
+                    collect_ocr_uses(&node.recognition, uses);
+                    self.collect_ocr_reference_nodes(&node.recognition, visited, uses);
+                }
+            } else {
+                let mut dummy = Map::new();
+                self.collect_ocr_reference_nodes(
+                    &parse_recognition(Some(item), &mut dummy),
+                    visited,
+                    uses,
+                );
+            }
+        }
+    }
+
+    fn validate_inline_recognition(
+        &self,
+        recognition: &RecognitionDraft,
+        node_name: &str,
+        out: &mut Vec<FlowDiagnostic>,
+    ) {
+        match recognition {
+            RecognitionDraft::Ocr {
+                color_filter,
+                condition,
+                ..
+            } => {
+                let filter = color_filter.trim();
+                if !filter.is_empty() {
+                    match self.node(filter) {
+                        None => out.push(FlowDiagnostic {
+                            level: DiagnosticLevel::Warning,
+                            message: format!(
+                                "步骤「{node_name}」OCR color_filter 引用了不存在的节点「{filter}」"
+                            ),
+                            node_name: Some(node_name.to_owned()),
+                            missing_template: None,
+                        }),
+                        Some(target) if target.recognition.kind_id() != "ColorMatch" => {
+                            out.push(FlowDiagnostic {
+                                level: DiagnosticLevel::Warning,
+                                message: format!(
+                                    "步骤「{node_name}」OCR color_filter「{filter}」不是 ColorMatch 节点"
+                                ),
+                                node_name: Some(node_name.to_owned()),
+                                missing_template: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if !condition.trim().is_empty() && !valid_ocr_condition(condition) {
+                    out.push(FlowDiagnostic {
+                        level: DiagnosticLevel::Warning,
+                        message: format!(
+                            "步骤「{node_name}」OCR condition「{condition}」格式无效，应为 <lhs> <op> <rhs>"
+                        ),
+                        node_name: Some(node_name.to_owned()),
+                        missing_template: None,
+                    });
+                }
+            }
+            RecognitionDraft::And { all_of, .. } => {
+                if all_of.is_empty() {
+                    out.push(FlowDiagnostic {
+                        level: DiagnosticLevel::Warning,
+                        message: format!("步骤「{node_name}」And.all_of 不能为空"),
+                        node_name: Some(node_name.to_owned()),
+                        missing_template: None,
+                    });
+                }
+                for item in all_of {
+                    self.validate_inline_item(item, node_name, out);
+                }
+            }
+            RecognitionDraft::Or { any_of, .. } => {
+                if any_of.is_empty() {
+                    out.push(FlowDiagnostic {
+                        level: DiagnosticLevel::Warning,
+                        message: format!("步骤「{node_name}」Or.any_of 不能为空"),
+                        node_name: Some(node_name.to_owned()),
+                        missing_template: None,
+                    });
+                }
+                for item in any_of {
+                    self.validate_inline_item(item, node_name, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn validate_inline_item(&self, item: &Value, node_name: &str, out: &mut Vec<FlowDiagnostic>) {
+        if let Some(name) = item.as_str() {
+            if self.node(name).is_none() {
+                out.push(FlowDiagnostic {
+                    level: DiagnosticLevel::Warning,
+                    message: format!("步骤「{node_name}」内联识别引用了不存在的节点「{name}」"),
+                    node_name: Some(node_name.to_owned()),
+                    missing_template: None,
+                });
+            }
+            return;
+        }
+        let mut dummy = Map::new();
+        let parsed = parse_recognition(Some(item), &mut dummy);
+        self.validate_inline_recognition(&parsed, node_name, out);
     }
 
     /// Saves modified `interface.json` and dirty `pipeline/*.json` files atomically.
@@ -2138,6 +3161,182 @@ pub const COMMON_KEYS: &[(i32, &str)] = &[
 // Parsing & serialization helpers
 // ---------------------------------------------------------------------------
 
+fn option_names(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Value::String(name) => vec![name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn remove_option_name(value: &mut Value, name: &str) -> bool {
+    let before = value.clone();
+    match value {
+        Value::Array(items) => items.retain(|item| item.as_str() != Some(name)),
+        Value::String(current) if current == name => *value = json!([]),
+        _ => {}
+    }
+    *value != before
+}
+
+fn update_option_attachment(value: &mut Value, name: &str, attached: bool) -> bool {
+    if !value.is_array() {
+        *value = json!([]);
+    }
+    let Some(items) = value.as_array_mut() else {
+        return false;
+    };
+    let changed = if attached {
+        if items.iter().any(|item| item.as_str() == Some(name)) {
+            false
+        } else {
+            items.push(Value::String(name.to_owned()));
+            true
+        }
+    } else {
+        let old_len = items.len();
+        items.retain(|item| item.as_str() != Some(name));
+        items.len() != old_len
+    };
+    if changed {
+        items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    changed
+}
+
+fn collect_ocr_uses(recognition: &RecognitionDraft, uses: &mut Vec<(String, bool, String)>) {
+    match recognition {
+        RecognitionDraft::Ocr {
+            only_rec,
+            model,
+            engine,
+            ..
+        } => {
+            if engine != "WeChatOCR" {
+                uses.push((model.clone(), *only_rec, recognition.kind_id().to_owned()));
+            }
+        }
+        RecognitionDraft::And { all_of, .. } => {
+            for item in all_of {
+                let mut dummy = Map::new();
+                collect_ocr_uses(&parse_recognition(Some(item), &mut dummy), uses);
+            }
+        }
+        RecognitionDraft::Or { any_of, .. } => {
+            for item in any_of {
+                let mut dummy = Map::new();
+                collect_ocr_uses(&parse_recognition(Some(item), &mut dummy), uses);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn valid_ocr_condition(condition: &str) -> bool {
+    let Ok(re) = regex::Regex::new(
+        r"^\s*(\$[0-9]+|-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(>=|<=|==|!=|>|<)\s*(\$[0-9]+|-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*$",
+    ) else {
+        return false;
+    };
+    re.captures(condition).is_some_and(|caps| {
+        [1, 3].into_iter().all(|idx| {
+            caps.get(idx).is_some_and(|side| {
+                side.as_str().starts_with('$')
+                    || side.as_str().parse::<f64>().is_ok_and(f64::is_finite)
+            })
+        })
+    })
+}
+
+fn validate_ocr_models(
+    bundle_root: &Path,
+    uses: &[(String, bool, String)],
+    out: &mut Vec<FlowDiagnostic>,
+) {
+    use std::collections::BTreeMap;
+    let mut dirs: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for (model, only_rec, _) in uses {
+        dirs.entry(model.trim().replace('\\', "/"))
+            .or_default()
+            .push(*only_rec);
+    }
+    for (model, only_recs) in dirs {
+        let root = bundle_root.join("model").join("ocr");
+        let dir = if model.is_empty() {
+            root.clone()
+        } else {
+            let relative = Path::new(&model);
+            if relative.is_absolute()
+                || model.split('/').any(|part| part == "..")
+                || model.split('/').any(|part| part == ".")
+                || model.starts_with('~')
+            {
+                out.push(FlowDiagnostic {
+                    level: DiagnosticLevel::Error,
+                    message: format!("OCR model「{model}」不是 model/ocr 下的合法相对子目录"),
+                    node_name: None,
+                    missing_template: None,
+                });
+                continue;
+            }
+            root.join(relative)
+        };
+        let display = if model.is_empty() {
+            "model/ocr".to_owned()
+        } else {
+            format!("model/ocr/{model}")
+        };
+        if !dir.is_dir() {
+            out.push(FlowDiagnostic {
+                level: DiagnosticLevel::Warning,
+                message: format!("OCR 模型目录缺失（MissingDir）：{display}"),
+                node_name: None,
+                missing_template: None,
+            });
+            continue;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries.filter_map(Result::ok).count(),
+            Err(_) => 0,
+        };
+        if entries == 0 {
+            out.push(FlowDiagnostic {
+                level: DiagnosticLevel::Warning,
+                message: format!("OCR 模型目录为空（EmptyDir）：{display}"),
+                node_name: None,
+                missing_template: None,
+            });
+            continue;
+        }
+        let mut missing = Vec::new();
+        if !dir.join("rec.onnx").is_file() {
+            missing.push("rec.onnx");
+        }
+        if !dir.join("keys.txt").is_file() {
+            missing.push("keys.txt");
+        }
+        if !only_recs.iter().all(|only_rec| *only_rec) && !dir.join("det.onnx").is_file() {
+            missing.push("det.onnx");
+        }
+        if !missing.is_empty() {
+            out.push(FlowDiagnostic {
+                level: DiagnosticLevel::Warning,
+                message: format!(
+                    "OCR 模型缺少文件（MissingFiles）：{}（{}）",
+                    display,
+                    missing.join(", ")
+                ),
+                node_name: None,
+                missing_template: None,
+            });
+        }
+    }
+}
+
 fn build_typed_obj(kind: &str, param: Map<String, Value>) -> Value {
     let mut obj = Map::new();
     obj.insert("type".into(), Value::String(kind.to_owned()));
@@ -2170,6 +3369,106 @@ fn parse_rect(v: Option<&Value>) -> Option<[i32; 4]> {
 
 fn val_to_u32(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_wait_freezes(v: Option<&Value>) -> (Option<u32>, Map<String, Value>) {
+    match v {
+        Some(Value::Number(n)) => (n.as_u64().map(|v| v as u32), Map::new()),
+        Some(Value::Object(m)) => {
+            let mut rest = m.clone();
+            let ms = rest.remove("time").and_then(|v| val_to_u32(&v));
+            (ms, rest)
+        }
+        _ => (None, Map::new()),
+    }
+}
+
+fn inline_recognition_templates(value: &Value) -> Vec<String> {
+    let mut dummy = Map::new();
+    let parsed = parse_recognition(Some(value), &mut dummy);
+    parsed.referenced_templates()
+}
+
+fn rewrite_inline_recognition(value: &mut Value, old_name: &str, new_name: &str) {
+    if value.as_str() == Some(old_name) {
+        *value = Value::String(new_name.to_owned());
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let kind = obj.get("type").and_then(Value::as_str).map(str::to_owned);
+    rewrite_inline_param(obj, old_name, new_name);
+    if let Some(param) = obj.get_mut("param").and_then(Value::as_object_mut) {
+        if let Some(kind) = kind {
+            rewrite_typed_inline_param(&kind, param, old_name, new_name);
+        } else {
+            rewrite_inline_param(param, old_name, new_name);
+        }
+    }
+}
+
+fn rewrite_inline_param(param: &mut Map<String, Value>, old_name: &str, new_name: &str) {
+    if let Some(kind) = param.get("recognition").and_then(Value::as_str) {
+        // v1 inline node object: recognition kind and fields share one object.
+        let kind = kind.to_owned();
+        rewrite_typed_inline_param(&kind, param, old_name, new_name);
+        return;
+    }
+    let kind = param.get("type").and_then(Value::as_str).map(str::to_owned);
+    if let Some(kind) = kind {
+        rewrite_typed_inline_param(&kind, param, old_name, new_name);
+    }
+}
+
+fn rewrite_typed_inline_param(
+    kind: &str,
+    param: &mut Map<String, Value>,
+    old_name: &str,
+    new_name: &str,
+) {
+    match kind {
+        "And" => {
+            if let Some(items) = param.get_mut("all_of").and_then(Value::as_array_mut) {
+                for item in items {
+                    rewrite_inline_recognition(item, old_name, new_name);
+                }
+            }
+        }
+        "Or" => {
+            if let Some(items) = param.get_mut("any_of").and_then(Value::as_array_mut) {
+                for item in items {
+                    rewrite_inline_recognition(item, old_name, new_name);
+                }
+            }
+        }
+        "OCR" if param.get("color_filter").and_then(Value::as_str) == Some(old_name) => {
+            param.insert("color_filter".into(), Value::String(new_name.to_owned()));
+        }
+        _ => {}
+    }
+}
+
+fn parse_replace(value: Option<&Value>) -> Vec<(String, String)> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let pair = |arr: &[Value]| {
+        if arr.len() != 2 {
+            return None;
+        }
+        Some((arr[0].as_str()?.to_owned(), arr[1].as_str()?.to_owned()))
+    };
+    match value {
+        Value::Array(arr) if arr.len() == 2 && arr.iter().all(Value::is_string) => {
+            pair(arr).into_iter().collect()
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_array().and_then(|arr| pair(arr)))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn parse_str_or_list(v: Option<&Value>) -> Vec<String> {
@@ -2255,6 +3554,14 @@ fn parse_recognition(
                 "connected",
                 "order_by",
                 "index",
+                "condition",
+                "color_filter",
+                "replace",
+                "model",
+                "engine",
+                "all_of",
+                "any_of",
+                "box_index",
             ] {
                 if let Some(v) = node_extra.remove(key) {
                     lifted.insert(key.to_owned(), v);
@@ -2312,11 +3619,59 @@ fn parse_recognition(
                 .remove("only_rec")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let condition = param
+                .remove("condition")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let color_filter = param
+                .remove("color_filter")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let replace = parse_replace(param.remove("replace").as_ref());
+            let model = param
+                .remove("model")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let engine = param
+                .remove("engine")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| s == "WeChatOCR")
+                .unwrap_or_default();
             RecognitionDraft::Ocr {
                 expected,
                 threshold,
                 roi,
                 only_rec,
+                condition,
+                color_filter,
+                replace,
+                model,
+                engine,
+                extra: param,
+            }
+        }
+        "And" => {
+            let all_of = param
+                .remove("all_of")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let box_index = param
+                .remove("box_index")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            RecognitionDraft::And {
+                all_of,
+                box_index,
+                extra: param,
+            }
+        }
+        "Or" => {
+            let any_of = param
+                .remove("any_of")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            RecognitionDraft::Or {
+                any_of,
                 extra: param,
             }
         }
@@ -2388,6 +3743,13 @@ fn parse_action(act_val: Option<&Value>, node_extra: &mut Map<String, Value>) ->
                 "duration",
                 "key",
                 "input_text",
+                "target_method",
+                "package",
+                "dx",
+                "dy",
+                "swipes",
+                "win32",
+                "bind_timeout",
             ] {
                 if let Some(v) = node_extra.remove(key) {
                     lifted.insert(key.to_owned(), v);
@@ -2412,9 +3774,14 @@ fn parse_action(act_val: Option<&Value>, node_extra: &mut Map<String, Value>) ->
             if target_offset.is_some() {
                 param.remove("target_offset");
             }
+            let target_method = param
+                .remove("target_method")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty());
             ActionDraft::Click {
                 target,
                 target_offset,
+                target_method,
                 extra: param,
             }
         }
@@ -2463,6 +3830,63 @@ fn parse_action(act_val: Option<&Value>, node_extra: &mut Map<String, Value>) ->
                 extra: param,
             }
         }
+        "StartApp" | "StopApp" => {
+            let package = param
+                .remove("package")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if kind == "StartApp" {
+                ActionDraft::StartApp {
+                    package,
+                    extra: param,
+                }
+            } else {
+                ActionDraft::StopApp {
+                    package,
+                    extra: param,
+                }
+            }
+        }
+        "Scroll" => {
+            let dx = param.remove("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let dy = param.remove("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let target = TargetDraft::from_value(param.remove("target").as_ref());
+            let target_offset = parse_rect(param.get("target_offset"));
+            if target_offset.is_some() {
+                param.remove("target_offset");
+            }
+            let target_method = param
+                .remove("target_method")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty());
+            ActionDraft::Scroll {
+                dx,
+                dy,
+                target,
+                target_offset,
+                target_method,
+                extra: param,
+            }
+        }
+        "MultiSwipe" => {
+            let swipes = param
+                .remove("swipes")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            ActionDraft::MultiSwipe {
+                swipes,
+                extra: param,
+            }
+        }
+        "BindTarget" => {
+            let win32 = param.remove("win32");
+            let bind_timeout = param.remove("bind_timeout").and_then(|v| val_to_u32(&v));
+            ActionDraft::BindTarget {
+                win32,
+                bind_timeout,
+                extra: param,
+            }
+        }
         _ => ActionDraft::CustomRaw {
             kind: kind.clone(),
             raw: if is_v2_obj {
@@ -2492,12 +3916,18 @@ fn make_preset_step(name: &str, step_num: usize, img_rel: &str, preset: StepPres
             action: ActionDraft::Click {
                 target: TargetDraft::SelfMatch,
                 target_offset: None,
+                target_method: None,
                 extra: Map::new(),
             },
             pre_delay: None,
             post_delay: Some(500),
             timeout: Some(20000),
             rate_limit: None,
+            max_hit: None,
+            repeat: None,
+            repeat_delay: None,
+            pre_wait_freezes_ms: None,
+            pre_wait_freezes_extra: Map::new(),
             post_wait_freezes_ms: None,
             post_wait_freezes_extra: Map::new(),
             next: Vec::new(),
@@ -2516,17 +3946,28 @@ fn make_preset_step(name: &str, step_num: usize, img_rel: &str, preset: StepPres
                 threshold: Some(0.30),
                 roi: None,
                 only_rec: false,
+                condition: String::new(),
+                color_filter: String::new(),
+                replace: Vec::new(),
+                model: String::new(),
+                engine: String::new(),
                 extra: Map::new(),
             },
             action: ActionDraft::Click {
                 target: TargetDraft::SelfMatch,
                 target_offset: None,
+                target_method: None,
                 extra: Map::new(),
             },
             pre_delay: None,
             post_delay: Some(500),
             timeout: Some(20000),
             rate_limit: None,
+            max_hit: None,
+            repeat: None,
+            repeat_delay: None,
+            pre_wait_freezes_ms: None,
+            pre_wait_freezes_extra: Map::new(),
             post_wait_freezes_ms: None,
             post_wait_freezes_extra: Map::new(),
             next: Vec::new(),
@@ -2549,6 +3990,11 @@ fn make_preset_step(name: &str, step_num: usize, img_rel: &str, preset: StepPres
             post_delay: Some(800),
             timeout: None,
             rate_limit: None,
+            max_hit: None,
+            repeat: None,
+            repeat_delay: None,
+            pre_wait_freezes_ms: None,
+            pre_wait_freezes_extra: Map::new(),
             post_wait_freezes_ms: None,
             post_wait_freezes_extra: Map::new(),
             next: Vec::new(),
@@ -2574,6 +4020,11 @@ fn make_preset_step(name: &str, step_num: usize, img_rel: &str, preset: StepPres
             post_delay: Some(400),
             timeout: None,
             rate_limit: None,
+            max_hit: None,
+            repeat: None,
+            repeat_delay: None,
+            pre_wait_freezes_ms: None,
+            pre_wait_freezes_extra: Map::new(),
             post_wait_freezes_ms: None,
             post_wait_freezes_extra: Map::new(),
             next: Vec::new(),
@@ -2596,6 +4047,11 @@ fn make_preset_step(name: &str, step_num: usize, img_rel: &str, preset: StepPres
             post_delay: None,
             timeout: None,
             rate_limit: None,
+            max_hit: None,
+            repeat: None,
+            repeat_delay: None,
+            pre_wait_freezes_ms: None,
+            pre_wait_freezes_extra: Map::new(),
             post_wait_freezes_ms: None,
             post_wait_freezes_extra: Map::new(),
             next: Vec::new(),
@@ -3066,5 +4522,610 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_workspace(nodes: Vec<NodeDraft>) -> FlowWorkspace {
+        let mut file = PipelineFileDraft {
+            rel_path: "test.json".to_owned(),
+            node_order: Vec::new(),
+            nodes: BTreeMap::new(),
+            top_meta: Map::new(),
+            dirty: false,
+        };
+        let mut node_file = BTreeMap::new();
+        for node in nodes {
+            node_file.insert(node.name.clone(), file.rel_path.clone());
+            file.node_order.push(node.name.clone());
+            file.nodes.insert(node.name.clone(), node);
+        }
+        let mut ws = FlowWorkspace::default();
+        if let Some(first) = file.node_order.first() {
+            ws.tasks.push(TaskEntry {
+                name: "Test".to_owned(),
+                label: "Test".to_owned(),
+                description: String::new(),
+                entry: first.clone(),
+                default_check: true,
+                group: Vec::new(),
+                extra: Map::new(),
+            });
+        }
+        ws.files.insert(file.rel_path.clone(), file);
+        ws.node_file = node_file;
+        ws
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("maa5771-flow-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp");
+        dir
+    }
+
+    fn test_ocr(
+        only_rec: bool,
+        model: &str,
+        engine: &str,
+        color_filter: &str,
+        condition: &str,
+    ) -> RecognitionDraft {
+        RecognitionDraft::Ocr {
+            expected: vec!["确认".to_owned()],
+            threshold: Some(0.3),
+            roi: None,
+            only_rec,
+            condition: condition.to_owned(),
+            color_filter: color_filter.to_owned(),
+            replace: Vec::new(),
+            model: model.to_owned(),
+            engine: engine.to_owned(),
+            extra: Map::new(),
+        }
+    }
+
+    fn option_draft(name: &str, kind: OptionKindDraft) -> OptionDraft {
+        let cases = if kind == OptionKindDraft::Input {
+            Vec::new()
+        } else {
+            vec![
+                OptionCaseDraft {
+                    name: "Yes".to_owned(),
+                    label: "是".to_owned(),
+                    description: "启用".to_owned(),
+                    pipeline_override_json: r#"{"Node":{"enabled":true}}"#.to_owned(),
+                    extra: Map::new(),
+                },
+                OptionCaseDraft {
+                    name: "No".to_owned(),
+                    label: "否".to_owned(),
+                    description: "关闭".to_owned(),
+                    pipeline_override_json: r#"{"Node":{"enabled":false}}"#.to_owned(),
+                    extra: Map::new(),
+                },
+            ]
+        };
+        let inputs = if kind == OptionKindDraft::Input {
+            vec![OptionInputDraft {
+                name: "count".to_owned(),
+                label: "次数".to_owned(),
+                description: "执行次数".to_owned(),
+                default: "3".to_owned(),
+                pipeline_type: "int".to_owned(),
+                verify: r"^[0-9]+$".to_owned(),
+                pattern_msg: "请输入数字".to_owned(),
+                extra: Map::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        OptionDraft {
+            name: name.to_owned(),
+            kind,
+            label: format!("选项{name}"),
+            description: "测试选项".to_owned(),
+            default_case: if matches!(kind, OptionKindDraft::Checkbox | OptionKindDraft::Input) {
+                String::new()
+            } else {
+                "Yes".to_owned()
+            },
+            default_cases: if kind == OptionKindDraft::Checkbox {
+                vec!["Yes".to_owned(), "No".to_owned()]
+            } else {
+                Vec::new()
+            },
+            cases,
+            inputs,
+            pipeline_override_json: if kind == OptionKindDraft::Input {
+                r#"{"Node":{"timeout":1000}}"#.to_owned()
+            } else {
+                "{}".to_owned()
+            },
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn generates_schema_valid_v6_pipeline_and_all_option_kinds() {
+        let dir = temp_dir("schema-v6");
+        let iface_path = dir.join("interface.json");
+        let pipe_dir = dir.join("pipeline");
+        fs::create_dir_all(&pipe_dir).unwrap();
+        fs::write(
+            &iface_path,
+            r#"{"interface_version":2.0,"name":"SchemaTest","controller":[],"resource":[],"task":[{"name":"Test","entry":"Ocr"}]}"#,
+        )
+        .unwrap();
+        let nodes = [
+            NodeDraft::from_value(
+                "Ocr".to_owned(),
+                &json!({
+                    "recognition": {"type":"OCR","param":{
+                        "expected":"([0-9]+)","condition":"$1 >= 10",
+                        "replace":[["一","1"]],"model":"custom",
+                        "color_filter":"Mask","only_rec":true
+                    }},
+                    "action": {"type":"Click","param":{"target_method":"Center"}},
+                    "max_hit":10,"repeat":2,"repeat_delay":20,
+                    "pre_wait_freezes":{"time":100,"threshold":0.5},
+                    "next":["Mask"]
+                }),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "Mask".to_owned(),
+                &json!({
+                    "recognition": {"type":"ColorMatch","param":{"method":4,"lower":[0,0,0],"upper":[255,255,255],"count":1}},
+                    "action": "DoNothing",
+                    "next":["And"]
+                }),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "And".to_owned(),
+                &json!({
+                    "recognition": {"type":"And","param":{"box_index":0,"all_of":[
+                        "Mask", {"type":"Or","param":{"any_of":[
+                            {"type":"TemplateMatch","param":{"template":"a.png"}},
+                            {"type":"OCR","param":{"expected":"ok"}}
+                        ]}}
+                    ]}},
+                    "action": "DoNothing",
+                    "next":["Start"]
+                }),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "Start".to_owned(),
+                &json!({"recognition":"DirectHit","action":{"type":"StartApp","param":{"package":"com.example.app"}},"next":["Stop"]}),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "Stop".to_owned(),
+                &json!({"recognition":"DirectHit","action":{"type":"StopApp","param":{"package":"com.example.app"}},"next":["Scroll"]}),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "Scroll".to_owned(),
+                &json!({"recognition":"DirectHit","action":{"type":"Scroll","param":{"dx":-120,"dy":120,"target":[0,0,720,1280],"target_method":"Uniform"}},"next":["MultiSwipe"]}),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "MultiSwipe".to_owned(),
+                &json!({"recognition":"DirectHit","action":{"type":"MultiSwipe","param":{"swipes":[]}},"next":["Bind"]}),
+            )
+            .unwrap(),
+            NodeDraft::from_value(
+                "Bind".to_owned(),
+                &json!({"recognition":"DirectHit","action":{"type":"BindTarget","param":{"win32":{"method":"Desktop"},"bind_timeout":20000}}}),
+            )
+            .unwrap(),
+        ];
+        let loaded = FlowWorkspace::load(&iface_path, &pipe_dir).unwrap();
+        let mut ws = test_workspace(nodes.to_vec());
+        ws.interface_doc = loaded.interface_doc;
+        ws.files.get_mut("test.json").unwrap().dirty = true;
+        for kind in OptionKindDraft::ALL {
+            ws.upsert_option_draft(&option_draft(kind.as_str(), kind))
+                .unwrap();
+            assert!(ws.set_task_option_attached(0, kind.as_str(), true));
+            ws.set_global_option_attached(kind.as_str(), true);
+        }
+        ws.save(&iface_path, &pipe_dir).unwrap();
+        if let Ok(dump) = std::env::var("MAA_DUMP_V6_DIR") {
+            let dump_dir = PathBuf::from(dump);
+            let dump_pipe = dump_dir.join("pipeline");
+            let _ = fs::remove_dir_all(&dump_dir);
+            fs::create_dir_all(&dump_pipe).unwrap();
+            fs::copy(&iface_path, dump_dir.join("interface.json")).unwrap();
+            fs::copy(pipe_dir.join("test.json"), dump_pipe.join("test.json")).unwrap();
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn flow_history_discrete_coalesced_redo_and_cap() {
+        let base = test_workspace(vec![make_preset_step(
+            "A",
+            1,
+            "a.png",
+            StepPreset::WaitDelay,
+        )]);
+        let mut history = FlowHistory::new();
+        let mut current = base.clone();
+        history.record_discrete(&current);
+        current.tasks[0].label = "one".to_owned();
+        history.record_coalesced("label", &current);
+        current.tasks[0].label = "two".to_owned();
+        history.record_coalesced("label", &current);
+        assert_eq!(history.undo_len(), 2);
+        current = history.undo(&current).expect("undo coalesced");
+        assert_eq!(current.tasks[0].label, "one");
+        assert!(history.can_redo());
+        history.break_coalesce();
+        history.record_coalesced("label", &current);
+        current.tasks[0].label = "three".to_owned();
+        assert!(!history.can_redo());
+        current = history.undo(&current).expect("undo discrete");
+        assert_eq!(current.tasks[0].label, "one");
+        current = history.undo(&current).expect("undo first");
+        assert_eq!(current.tasks[0].label, "Test");
+        assert!(!history.can_undo());
+        current = history.redo(&current).expect("redo");
+        assert_eq!(current.tasks[0].label, "one");
+        history.clear();
+        assert!(!history.can_undo() && !history.can_redo());
+
+        for i in 0..55 {
+            history.record_discrete(&base);
+            current.tasks[0].label = format!("edit{i}");
+        }
+        assert_eq!(history.undo_len(), MAX_UNDO_STEPS);
+    }
+
+    #[test]
+    fn v6_fields_roundtrip_and_rename_propagate() {
+        let raw = json!({
+            "max_hit": 7,
+            "repeat": 3,
+            "repeat_delay": 40,
+            "pre_wait_freezes": {"time": 120, "threshold": 0.5, "rate": 2},
+            "post_wait_freezes": {"time": 240, "threshold": 0.6},
+            "recognition": {"type": "And", "param": {
+                "box_index": 1,
+                "all_of": ["Old", {"type": "Or", "param": {"any_of": [
+                    {"type": "OCR", "param": {"color_filter": "Old", "future": 1}},
+                    {"type": "TemplateMatch", "param": {"template": "inline.png"}}
+                ]}}]
+            }},
+            "action": {"type": "Click", "param": {
+                "target": "Old", "target_method": "Center", "future_action": 2
+            }}
+        });
+        let mut node = NodeDraft::from_value("N".to_owned(), &raw).expect("parse v6");
+        assert_eq!(node.to_value(), raw);
+        assert_eq!(node.referenced_templates(), vec!["inline.png"]);
+        assert_eq!(node.max_hit, Some(7));
+        assert_eq!(node.pre_wait_freezes_ms, Some(120));
+        assert_eq!(node.pre_wait_freezes_extra["threshold"], 0.5);
+        assert_eq!(node.recognition_type_and_param().0, "And");
+        assert_eq!(node.action_type_and_param().0, "Click");
+
+        node.recognition.rewrite_node_ref("Old", "New");
+        node.action.rewrite_node_ref("Old", "New");
+        let out = node.to_value();
+        assert_eq!(out["recognition"]["param"]["all_of"][0], "New");
+        assert_eq!(
+            out["recognition"]["param"]["all_of"][1]["param"]["any_of"][0]["param"]["color_filter"],
+            "New"
+        );
+        assert_eq!(out["action"]["param"]["target"], "New");
+        let mut v1_inline = json!({
+            "recognition": "And",
+            "all_of": ["Old", {"recognition": "OCR", "color_filter": "Old"}]
+        });
+        rewrite_inline_recognition(&mut v1_inline, "Old", "New");
+        assert_eq!(v1_inline["all_of"][0], "New");
+        assert_eq!(v1_inline["all_of"][1]["color_filter"], "New");
+
+        let ocr = json!({"type": "OCR", "param": {
+            "condition": "$2 >= 50", "color_filter": "Mask",
+            "replace": [["a", "b"], ["c", "d"]], "model": "custom",
+            "engine": "WeChatOCR", "unknown": 9
+        }});
+        let parsed = NodeDraft::from_value(
+            "O".into(),
+            &json!({"recognition": ocr, "action": "DoNothing"}),
+        )
+        .unwrap();
+        assert_eq!(parsed.to_value()["recognition"], ocr);
+        assert_eq!(parsed.referenced_templates(), Vec::<String>::new());
+        let single = NodeDraft::from_value(
+            "O".into(),
+            &json!({"recognition": {"type": "OCR", "param": {"replace": ["a", "b"]}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            single.to_value()["recognition"]["param"]["replace"],
+            json!([["a", "b"]])
+        );
+        let empty = NodeDraft::from_value("O".into(), &json!({"recognition": {"type": "OCR", "param": {"condition": " ", "color_filter": "", "model": "", "engine": "Default"}}})).unwrap();
+        assert!(empty.to_value()["recognition"].get("param").is_none());
+
+        for action in [
+            json!({"type": "StartApp", "param": {"package": "pkg", "extra": 1}}),
+            json!({"type": "StopApp", "param": {"package": "pkg"}}),
+            json!({"type": "Scroll", "param": {"dx": -120, "dy": 240, "target": "Old", "target_offset": [1,2,3,4], "target_method": "Uniform"}}),
+            json!({"type": "MultiSwipe", "param": {"swipes": [{"begin": [1,2], "end": [3,4]}]}}),
+            json!({"type": "BindTarget", "param": {"win32": {"method": "Desktop"}, "bind_timeout": 20000}}),
+        ] {
+            let n = NodeDraft::from_value(
+                "A".into(),
+                &json!({"recognition": "DirectHit", "action": action}),
+            )
+            .unwrap();
+            assert_eq!(n.to_value()["action"], action);
+        }
+    }
+
+    #[test]
+    fn cropper_helpers_and_test_payloads() {
+        let mut ws = test_workspace(vec![make_preset_step(
+            "A",
+            1,
+            "a.png",
+            StepPreset::TemplateClick,
+        )]);
+        assert!(ws.apply_cropped_template_with_mask(
+            "A",
+            "new.png",
+            Some([1, 2, 3, 4]),
+            0.9,
+            Some(true)
+        ));
+        assert!(ws.apply_cropped_template_with_mask("A", "new.png", None, 0.9, None));
+        assert_eq!(
+            ws.node("A").unwrap().recognition.to_value()["param"]["green_mask"],
+            true
+        );
+        assert!(ws.apply_cropped_template_with_mask("A", "new.png", None, 0.9, Some(false)));
+        assert!(
+            ws.node("A").unwrap().recognition.to_value()["param"]
+                .get("green_mask")
+                .is_none()
+        );
+        assert!(ws.apply_color_match("A", 6, vec![10], vec![200], 4, Some([0, 0, 10, 10]), true));
+        let (kind, param) = ws.node("A").unwrap().recognition_type_and_param();
+        assert_eq!(kind, "ColorMatch");
+        assert_eq!(
+            serde_json::from_str::<Value>(&param).unwrap(),
+            json!({"method":6,"lower":[10],"upper":[200],"count":4,"roi":[0,0,10,10],"connected":true})
+        );
+        assert!(!ws.apply_color_match("missing", 4, vec![], vec![], 1, None, false));
+    }
+
+    #[test]
+    fn option_crud_attach_detach_and_save_reload() {
+        let dir = temp_dir("options");
+        let iface_path = dir.join("interface.json");
+        let pipe_dir = dir.join("pipeline");
+        fs::create_dir_all(&pipe_dir).unwrap();
+        fs::write(&iface_path, r#"{"task":[{"name":"Test","entry":"A"}]}"#).unwrap();
+        fs::write(
+            pipe_dir.join("test.json"),
+            r#"{"A":{"recognition":"DirectHit","action":"DoNothing"}}"#,
+        )
+        .unwrap();
+        let mut ws = FlowWorkspace::load(&iface_path, &pipe_dir).unwrap();
+        for kind in OptionKindDraft::ALL {
+            let name = kind.as_str();
+            let draft = option_draft(name, kind);
+            ws.upsert_option_draft(&draft).unwrap();
+            assert_eq!(ws.get_option_draft(name).unwrap(), Some(draft));
+            assert!(ws.set_task_option_attached(0, name, true));
+            ws.set_global_option_attached(name, true);
+        }
+        assert_eq!(
+            ws.list_option_names(),
+            vec!["checkbox", "input", "select", "switch"]
+        );
+        assert_eq!(ws.task_options(0).len(), 4);
+        assert_eq!(ws.global_options().len(), 4);
+        assert!(!ws.set_task_option_attached(0, "missing", true));
+        assert!(ws.set_task_option_attached(0, "select", false));
+        ws.set_global_option_attached("select", false);
+        assert!(!ws.task_options(0).contains(&"select".to_owned()));
+        ws.save(&iface_path, &pipe_dir).unwrap();
+        let mut reloaded = FlowWorkspace::load(&iface_path, &pipe_dir).unwrap();
+        assert_eq!(reloaded.task_options(0).len(), 3);
+        assert_eq!(reloaded.global_options().len(), 3);
+        assert_eq!(
+            reloaded
+                .get_option_draft("checkbox")
+                .unwrap()
+                .unwrap()
+                .default_cases,
+            vec!["Yes", "No"]
+        );
+        assert!(reloaded.delete_option("checkbox"));
+        assert!(!reloaded.delete_option("checkbox"));
+        assert!(!reloaded.task_options(0).contains(&"checkbox".to_owned()));
+        assert!(!reloaded.global_options().contains(&"checkbox".to_owned()));
+        reloaded.save(&iface_path, &pipe_dir).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&iface_path).unwrap()).unwrap();
+        assert!(value["option"].get("checkbox").is_none());
+        assert_eq!(value["global_option"], json!(["input", "switch"]));
+
+        let mut invalid = option_draft("bad", OptionKindDraft::Input);
+        invalid.name = "bad name".to_owned();
+        assert!(ws.upsert_option_draft(&invalid).is_err());
+        invalid = option_draft("bad", OptionKindDraft::Input);
+        invalid.inputs[0].verify = "[".to_owned();
+        assert!(ws.upsert_option_draft(&invalid).is_err());
+        invalid = option_draft("bad", OptionKindDraft::Input);
+        invalid.pipeline_override_json = "[]".to_owned();
+        assert!(ws.upsert_option_draft(&invalid).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ocr_model_diagnostics_distinguish_states() {
+        let mut node = make_preset_step("A", 1, "a.png", StepPreset::OcrClick);
+        let ws = test_workspace(vec![node.clone()]);
+        let bundle = temp_dir("ocr-missing");
+        let diagnostics = ws.validate_task(0, &bundle, &bundle);
+        assert!(diagnostics.iter().any(|d| d.message.contains("MissingDir")));
+        let ocr = bundle.join("model/ocr");
+        fs::create_dir_all(&ocr).unwrap();
+        assert!(
+            ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("EmptyDir"))
+        );
+        for file in ["rec.onnx", "keys.txt"] {
+            fs::write(ocr.join(file), "test").unwrap();
+        }
+        assert!(
+            ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("MissingFiles") && d.message.contains("det.onnx"))
+        );
+        node.recognition = test_ocr(true, "", "", "", "");
+        let ws = test_workspace(vec![node.clone()]);
+        assert!(
+            !ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("MissingFiles"))
+        );
+        node.recognition = test_ocr(false, "custom", "", "", "");
+        let ws = test_workspace(vec![node]);
+        assert!(
+            ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("model/ocr/custom"))
+        );
+        fs::create_dir_all(ocr.join("custom")).unwrap();
+        for file in ["det.onnx", "rec.onnx", "keys.txt"] {
+            fs::write(ocr.join("custom").join(file), "test").unwrap();
+        }
+        assert!(
+            !ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("Missing"))
+        );
+        let _ = fs::remove_dir_all(bundle);
+    }
+
+    #[test]
+    fn ocr_wechat_inline_and_v6_diagnostics() {
+        let mut node = make_preset_step("A", 1, "a.png", StepPreset::OcrClick);
+        node.recognition = test_ocr(false, "", "WeChatOCR", "", "");
+        let ws = test_workspace(vec![node]);
+        let bundle = temp_dir("wechat");
+        assert!(
+            !ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("OCR"))
+        );
+        let _ = fs::remove_dir_all(bundle);
+
+        let mut node = make_preset_step("A", 1, "a.png", StepPreset::OcrClick);
+        node.recognition = RecognitionDraft::And {
+            all_of: vec![
+                json!({"type": "OCR", "param": {"model": "inline"}}),
+                json!("Missing"),
+            ],
+            box_index: None,
+            extra: Map::new(),
+        };
+        let ws = test_workspace(vec![node]);
+        let bundle = temp_dir("inline");
+        let diagnostics = ws.validate_task(0, &bundle, &bundle);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("model/ocr/inline"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("不存在") && d.message.contains("Missing"))
+        );
+        let _ = fs::remove_dir_all(&bundle);
+
+        let mut empty_and = make_preset_step("A", 1, "a.png", StepPreset::WaitDelay);
+        empty_and.recognition = RecognitionDraft::And {
+            all_of: Vec::new(),
+            box_index: None,
+            extra: Map::new(),
+        };
+        let empty_ws = test_workspace(vec![empty_and]);
+        assert!(
+            empty_ws
+                .validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("And.all_of"))
+        );
+
+        let mut node = make_preset_step("A", 1, "a.png", StepPreset::OcrClick);
+        node.recognition = test_ocr(false, "../escape", "", "NoColor", "$1 => 2");
+        let ws = test_workspace(vec![node]);
+        let bundle = temp_dir("bad-fields");
+        let diagnostics = ws.validate_task(0, &bundle, &bundle);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("color_filter") && d.message.contains("不存在"))
+        );
+        assert!(diagnostics.iter().any(|d| d.message.contains("condition")));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("合法相对子目录"))
+        );
+        let _ = fs::remove_dir_all(bundle);
+
+        let mut mask = make_preset_step("Mask", 1, "mask.png", StepPreset::TemplateClick);
+        mask.recognition = RecognitionDraft::ColorMatch {
+            method: 4,
+            lower: vec![0, 0, 0],
+            upper: vec![255, 255, 255],
+            count: 1,
+            roi: None,
+            connected: false,
+            extra: Map::new(),
+        };
+        let mut node = make_preset_step("A", 1, "a.png", StepPreset::OcrClick);
+        node.recognition = test_ocr(false, "../escape", "", "Mask", "$0 >= -1.5");
+        node.next = vec![NextTarget::plain("Mask")];
+        let ws = test_workspace(vec![node.clone(), mask.clone()]);
+        let bundle = temp_dir("good-fields");
+        assert!(
+            !ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("color_filter") || d.message.contains("condition"))
+        );
+        node.recognition = test_ocr(false, "../escape", "", "A", "$0 == 1");
+        let ws = test_workspace(vec![node, mask]);
+        assert!(
+            ws.validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("不是 ColorMatch"))
+        );
+        let mut empty_or = make_preset_step("A", 1, "a.png", StepPreset::WaitDelay);
+        empty_or.recognition = RecognitionDraft::Or {
+            any_of: Vec::new(),
+            extra: Map::new(),
+        };
+        let empty_ws = test_workspace(vec![empty_or]);
+        assert!(
+            empty_ws
+                .validate_task(0, &bundle, &bundle)
+                .iter()
+                .any(|d| d.message.contains("Or.any_of"))
+        );
+        let _ = fs::remove_dir_all(bundle);
     }
 }

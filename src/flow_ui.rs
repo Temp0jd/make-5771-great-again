@@ -9,12 +9,22 @@ use std::path::Path;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
 
-use crate::engine::LogLevel;
+use crate::engine::{ActionTestResult, LogLevel, RecognitionTestResult};
 use crate::flow::{
-    ActionDraft, COMMON_KEYS, DiagnosticLevel, FlowTemplateKind, FlowWorkspace, NextTarget,
-    NodeDraft, RecognitionDraft, ReorderOutcome, StepPreset, TargetDraft, vk_label,
+    ActionDraft, COMMON_KEYS, DiagnosticLevel, FlowHistory, FlowTemplateKind, FlowWorkspace,
+    NextTarget, NodeDraft, OptionDraft, RecognitionDraft, ReorderOutcome, StepPreset, TargetDraft,
+    vk_label,
 };
+use crate::flow_graph::MiniFlowchartState;
 use crate::theme;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlowRuntimeContext {
+    pub busy: bool,
+    pub connected: bool,
+    pub runtime_ready: bool,
+    pub has_cached_frame: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum FlowUiAction {
@@ -31,7 +41,33 @@ pub enum FlowUiAction {
         suggested_rel_path: String,
         threshold: f32,
     },
+    JumpToCropperColor {
+        node_name: String,
+        step_label: String,
+        method: i32,
+        lower: Vec<i32>,
+        upper: Vec<i32>,
+    },
+    TestNodeRecognition {
+        node_name: String,
+        label: String,
+        reco_type: String,
+        reco_param_json: String,
+        use_live_screencap: bool,
+        request_draw: bool,
+    },
+    TestNodeAction {
+        node_name: String,
+        label: String,
+        action_type: String,
+        action_param_json: String,
+        box_rect: [i32; 4],
+        reco_detail_json: String,
+    },
     OpenPipelineDir,
+    OpenOcrModelDir {
+        subdir: String,
+    },
     Toast(LogLevel, String),
 }
 
@@ -58,6 +94,24 @@ pub struct FlowUiState {
     pub pending_add_next: BTreeMap<String, String>,
     pub pending_add_error: BTreeMap<String, String>,
     pub pending_vk_input: BTreeMap<String, String>,
+    pub history: FlowHistory,
+    pub show_flowchart: bool,
+    pub flowchart_state: MiniFlowchartState,
+    pub scroll_to_node: Option<String>,
+    pub show_options_panel: bool,
+    pub selected_option_name: Option<String>,
+    pub option_editor_draft: Option<OptionDraft>,
+    pub option_editor_error: Option<String>,
+    pub new_option_name: String,
+    pub dragging_step_node: Option<String>,
+    pub reco_test_results: BTreeMap<String, RecognitionTestResult>,
+    pub reco_test_textures: BTreeMap<String, egui::TextureHandle>,
+    pub action_test_results: BTreeMap<String, ActionTestResult>,
+    pub pending_reco_test_nodes: BTreeSet<String>,
+    pub pending_action_test_nodes: BTreeSet<String>,
+    pub expanded_test_json_nodes: BTreeSet<String>,
+    pub expanded_advanced_nodes: BTreeSet<String>,
+    pub test_request_draw: bool,
 }
 
 impl Default for FlowUiState {
@@ -85,6 +139,24 @@ impl Default for FlowUiState {
             pending_add_next: BTreeMap::new(),
             pending_add_error: BTreeMap::new(),
             pending_vk_input: BTreeMap::new(),
+            history: FlowHistory::new(),
+            show_flowchart: false,
+            flowchart_state: MiniFlowchartState::default(),
+            scroll_to_node: None,
+            show_options_panel: false,
+            selected_option_name: None,
+            option_editor_draft: None,
+            option_editor_error: None,
+            new_option_name: String::new(),
+            dragging_step_node: None,
+            reco_test_results: BTreeMap::new(),
+            reco_test_textures: BTreeMap::new(),
+            action_test_results: BTreeMap::new(),
+            pending_reco_test_nodes: BTreeSet::new(),
+            pending_action_test_nodes: BTreeSet::new(),
+            expanded_test_json_nodes: BTreeSet::new(),
+            expanded_advanced_nodes: BTreeSet::new(),
+            test_request_draw: false,
         }
     }
 }
@@ -110,6 +182,7 @@ impl FlowUiState {
                 self.rename_target_node = None;
                 self.raw_json_node = None;
                 self.raw_json_error = None;
+                self.clear_runtime_test_state();
             }
             Err(err) => {
                 self.workspace = None;
@@ -131,6 +204,25 @@ impl FlowUiState {
     pub fn is_dirty(&self) -> bool {
         self.workspace.as_ref().is_some_and(FlowWorkspace::is_dirty)
     }
+
+    pub fn push_undo_snapshot(&mut self) {
+        if let Some(ws) = &self.workspace {
+            self.history.record_discrete(ws);
+        }
+    }
+
+    pub fn clear_runtime_test_state(&mut self) {
+        self.history.clear();
+        self.reco_test_results.clear();
+        self.reco_test_textures.clear();
+        self.action_test_results.clear();
+        self.pending_reco_test_nodes.clear();
+        self.pending_action_test_nodes.clear();
+        self.expanded_test_json_nodes.clear();
+        self.dragging_step_node = None;
+        self.option_editor_draft = None;
+        self.option_editor_error = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,9 +233,14 @@ pub fn render_flow_tab(
     image_root: &Path,
     bundle_root: &Path,
     existing_images: &[String],
-    busy: bool,
-    connected: bool,
+    runtime: FlowRuntimeContext,
 ) -> Vec<FlowUiAction> {
+    let FlowRuntimeContext {
+        busy,
+        connected,
+        runtime_ready: _,
+        has_cached_frame: _,
+    } = runtime;
     let mut actions = Vec::new();
     ui.add_space(4.0);
 
@@ -1398,6 +1495,9 @@ fn render_step_card(
                     });
                     render_optional_roi(ui, ("rec-roi-cm", node_name), roi);
                 }
+                RecognitionDraft::And { .. } | RecognitionDraft::Or { .. } => {
+                    ui.label("And/Or 复合识别请使用原始 JSON 编辑。");
+                }
                 RecognitionDraft::CustomRaw { kind, .. } => {
                     ui.label(
                         RichText::new(format!(
@@ -1585,6 +1685,13 @@ fn render_step_card(
                                 .desired_width(280.0),
                         );
                     });
+                }
+                ActionDraft::StartApp { .. }
+                | ActionDraft::StopApp { .. }
+                | ActionDraft::Scroll { .. }
+                | ActionDraft::MultiSwipe { .. }
+                | ActionDraft::BindTarget { .. } => {
+                    ui.label("该动作请使用原始 JSON 编辑。");
                 }
                 ActionDraft::CustomRaw { kind, .. } => {
                     ui.label(
