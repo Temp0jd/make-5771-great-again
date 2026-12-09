@@ -675,14 +675,16 @@ fn summary_bar(ui: &mut egui::Ui, graph: &TaskGraph, state: &mut MiniFlowchartSt
         edge_legend(ui, EdgeKind::Next, "next 实线");
         edge_legend(ui, EdgeKind::OnError, "on_error 虚线");
         edge_legend(ui, EdgeKind::JumpBack, "jump_back / 循环 回弧");
-        ui.add_space(4.0);
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new("孤立节点")
                 .size(11.0)
                 .color(theme::secondary_label()),
         );
         theme::switch(ui, &mut state.show_orphans);
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         if ui
             .add(egui::Button::new("-").min_size(Vec2::new(24.0, 22.0)))
             .on_hover_text("缩小画布")

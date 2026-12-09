@@ -7,18 +7,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
 use regex::Regex;
 
 use crate::art::{self, BackgroundArt, PortraitStrength};
-use crate::config::{TaskRunConfig, UiSettings, UserConfig};
-use crate::cropper::{self, DebugImageEntry, PipelineTemplateRef, PixelRect};
+use crate::config::{InferenceBackend, TaskRunConfig, UiSettings, UserConfig};
+use crate::cropper::{
+    self, ColorMaskPreview, ColorSpaceMethod, DebugImageEntry, OcrModelCheck, PipelineTemplateRef,
+    PixelRect, TemplateMaskEditor,
+};
 use crate::engine::{
-    CapturedFrame, ConnectRequest, ConnectionState, EngineCommand, EngineEvent, EngineHandle,
-    KEYBOARD_CHOICES, LogEntry, LogLevel, MOUSE_CHOICES, QueueOutcome, QueuedTask, RunState,
-    RuntimeState, SCREENCAP_CHOICES, WindowInfo,
+    ActionTestRequest, ActionTestResult, CapturedFrame, ConnectRequest, ConnectionState,
+    EngineCommand, EngineEvent, EngineHandle, KEYBOARD_CHOICES, LogEntry, LogLevel, MOUSE_CHOICES,
+    OverrideImageSpec, QueueOutcome, QueuedTask, RecognitionTestRequest, RecognitionTestResult,
+    RecognitionTestTarget, RunState, RuntimeState, SCREENCAP_CHOICES, WindowInfo,
 };
 use crate::flow_ui::{self, FlowUiAction, FlowUiState};
 use crate::interface::{InterfaceManifest, OptionDef, OptionValue};
@@ -32,6 +37,11 @@ const TOAST_DURATION: Duration = Duration::from_secs(4);
 const RESIZE_BORDER: f32 = 6.0;
 const RESIZE_CORNER: f32 = 12.0;
 const MAX_OPTION_DEPTH: usize = 6;
+/// Cropper canvas viewport height in points.
+const CROPPER_CANVAS_HEIGHT: f32 = 430.0;
+const CROPPER_ZOOM_MIN: f32 = 0.25;
+const CROPPER_ZOOM_MAX: f32 = 6.0;
+const CROPPER_MASK_CANVAS_MAX: Vec2 = Vec2::new(420.0, 260.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -89,6 +99,41 @@ struct CropperReturnTarget {
     step_label: String,
 }
 
+/// Active interaction mode of the Cropper canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CropperToolMode {
+    Crop,
+    MaskBrush,
+    ColorPicker,
+}
+
+impl CropperToolMode {
+    const ALL: [Self; 3] = [Self::Crop, Self::MaskBrush, Self::ColorPicker];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Crop => "框选模板",
+            Self::MaskBrush => "绿幕涂抹",
+            Self::ColorPicker => "取色 ColorMatch",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Crop => "在画面上拖拽框选模板区域",
+            Self::MaskBrush => "用笔刷涂抹需要忽略的像素（保存为 green_mask）",
+            Self::ColorPicker => "点击取单像素颜色，拖拽取区域平均颜色",
+        }
+    }
+}
+
+/// What a ColorMatch sample request should read from the current frame.
+#[derive(Debug, Clone, Copy)]
+enum ColorSampleRequest {
+    Pixel(u32, u32),
+    Rect(PixelRect),
+}
+
 struct CropperState {
     source_label: String,
     local_path_input: String,
@@ -107,6 +152,37 @@ struct CropperState {
     show_existing_images: bool,
     last_saved_info: Option<String>,
     return_target: Option<CropperReturnTarget>,
+    tool_mode: CropperToolMode,
+    canvas_zoom: f32,
+    canvas_pan: Vec2,
+    pan_mode: bool,
+    file_picker_rx: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    // Green-mask brush state.
+    mask_editor: Option<TemplateMaskEditor>,
+    mask_texture: Option<egui::TextureHandle>,
+    mask_brush_radius: u32,
+    mask_erase_mode: bool,
+    mask_last_pos: Option<(i32, i32)>,
+    mask_source_key: Option<(PixelRect, Option<u32>)>,
+    // ColorMatch picker state.
+    color_method: ColorSpaceMethod,
+    color_tolerance: Vec<i32>,
+    color_lower: Vec<i32>,
+    color_upper: Vec<i32>,
+    color_count: u32,
+    color_connected: bool,
+    color_show_overlay: bool,
+    color_sample_rgb: Option<[u8; 3]>,
+    color_sample_pixels: usize,
+    color_overlay_preview: Option<ColorMaskPreview>,
+    color_overlay_texture: Option<egui::TextureHandle>,
+    color_overlay_dirty: bool,
+    color_drag_anchor: Option<(f32, f32)>,
+    // In-cropper live recognition test.
+    last_reco_test: Option<RecognitionTestResult>,
+    last_reco_draw_tex: Option<egui::TextureHandle>,
+    pending_reco_test: bool,
+    test_request_draw: bool,
 }
 
 impl Default for CropperState {
@@ -129,7 +205,69 @@ impl Default for CropperState {
             show_existing_images: false,
             last_saved_info: None,
             return_target: None,
+            tool_mode: CropperToolMode::Crop,
+            canvas_zoom: 1.0,
+            canvas_pan: Vec2::ZERO,
+            pan_mode: false,
+            file_picker_rx: None,
+            mask_editor: None,
+            mask_texture: None,
+            mask_brush_radius: 4,
+            mask_erase_mode: false,
+            mask_last_pos: None,
+            mask_source_key: None,
+            color_method: ColorSpaceMethod::Hsv,
+            color_tolerance: ColorSpaceMethod::Hsv.default_tolerance(),
+            color_lower: vec![0, 0, 0],
+            color_upper: vec![180, 255, 255],
+            color_count: 50,
+            color_connected: false,
+            color_show_overlay: true,
+            color_sample_rgb: None,
+            color_sample_pixels: 0,
+            color_overlay_preview: None,
+            color_overlay_texture: None,
+            color_overlay_dirty: true,
+            color_drag_anchor: None,
+            last_reco_test: None,
+            last_reco_draw_tex: None,
+            pending_reco_test: false,
+            test_request_draw: true,
         }
+    }
+}
+
+impl CropperState {
+    /// Drop the green-mask editor (it no longer matches the framed region).
+    fn reset_mask_editor(&mut self) {
+        self.mask_editor = None;
+        self.mask_texture = None;
+        self.mask_source_key = None;
+        self.mask_last_pos = None;
+    }
+
+    /// Invalidate the cached ColorMatch overlay so it is recomputed on the next frame.
+    fn mark_color_overlay_dirty(&mut self) {
+        self.color_overlay_dirty = true;
+        self.color_overlay_texture = None;
+        self.color_overlay_preview = None;
+    }
+
+    /// Resize `lower` / `upper` / `tolerance` to the current color space channel count.
+    fn normalize_color_channels(&mut self) {
+        let channels = self.color_method.channel_names().len();
+        let maxima = self.color_method.channel_max();
+        let fix = |values: &mut Vec<i32>, fallback: i32| {
+            values.resize(channels, fallback);
+            values.truncate(channels);
+            for (i, value) in values.iter_mut().enumerate() {
+                let max = maxima.get(i).copied().unwrap_or(255);
+                *value = (*value).clamp(0, max);
+            }
+        };
+        fix(&mut self.color_lower, 0);
+        fix(&mut self.color_upper, 255);
+        fix(&mut self.color_tolerance, 0);
     }
 }
 
@@ -163,6 +301,8 @@ pub struct Maa5771App {
     flow_ui: FlowUiState,
     cropper: CropperState,
     pending_jump_to_cropper: bool,
+    ocr_issues: Vec<OcrModelCheck>,
+    next_test_request_id: u64,
 
     mascots: Mascots,
     background_art: BackgroundArt,
@@ -273,6 +413,8 @@ impl Maa5771App {
             flow_ui: FlowUiState::default(),
             cropper: CropperState::default(),
             pending_jump_to_cropper: false,
+            ocr_issues: Vec::new(),
+            next_test_request_id: 1,
             mascots,
             background_art,
             portrait_index,
@@ -357,6 +499,13 @@ impl Maa5771App {
         manifest.resolve_resource_paths(&self.config.selected_resource, &self.paths.root)
     }
 
+    fn active_bundle_root(&self) -> PathBuf {
+        self.active_bundle_paths()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.paths.root.join("resource").join("base"))
+    }
+
     fn active_image_root(&self) -> PathBuf {
         self.active_bundle_paths()
             .last()
@@ -386,10 +535,123 @@ impl Maa5771App {
             .filter(|&v| v > 0)
     }
 
+    /// `(display_short_side, display_long_side, display_raw)` of the selected controller.
+    fn active_display_scaling(&self) -> (Option<u32>, Option<u32>, bool) {
+        let Some(ctrl) = self
+            .manifest
+            .as_ref()
+            .and_then(|m| m.find_controller(&self.config.selected_controller))
+        else {
+            return (None, None, false);
+        };
+        (
+            ctrl.display_short_side
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+            ctrl.display_long_side
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+            ctrl.display_raw.unwrap_or(false),
+        )
+    }
+
+    fn active_resource_label(&self) -> String {
+        self.manifest
+            .as_ref()
+            .and_then(|m| m.find_resource(&self.config.selected_resource))
+            .map(|r| r.display_name().to_owned())
+            .unwrap_or_else(|| self.config.selected_resource.clone())
+    }
+
+    /// `<bundle_root>/model/ocr[<sanitized subdir>]`, rejecting absolute / escaping paths.
+    fn ocr_model_dir(&self, subdir: &str) -> PathBuf {
+        let base = self.active_bundle_root().join("model").join("ocr");
+        let raw = subdir.trim().replace('\\', "/");
+        if raw.is_empty() || raw.starts_with('/') || raw.contains(':') {
+            return base;
+        }
+        let mut dir = base.clone();
+        for part in raw.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => return base,
+                normal => dir.push(normal),
+            }
+        }
+        dir
+    }
+
+    fn open_ocr_model_dir(&mut self, subdir: &str) {
+        let dir = self.ocr_model_dir(subdir);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.set_toast(
+                LogLevel::Warning,
+                format!("无法创建 OCR 模型目录 {}：{err}", dir.display()),
+            );
+            return;
+        }
+        match paths::open_in_file_manager(&dir) {
+            Ok(()) => self.set_toast(
+                LogLevel::Info,
+                format!("已打开 OCR 模型目录：{}", dir.display()),
+            ),
+            Err(err) => self.set_toast(LogLevel::Warning, err),
+        }
+    }
+
     fn refresh_cropper_assets(&mut self) {
         let bundles = self.active_bundle_paths();
         self.cropper.template_refs = cropper::scan_pipeline_template_refs(&bundles);
         self.cropper.existing_images = cropper::list_existing_images(&self.active_image_root());
+        self.ocr_issues = cropper::summarize_bundle_ocr_issues(
+            &self.active_bundle_root(),
+            &self.active_pipeline_dir(),
+        );
+    }
+
+    fn apply_inference_backend(&self) {
+        self.engine.send(EngineCommand::ApplyInferenceBackend {
+            backend: self.config.inference_backend,
+            device_id: self.config.inference_device_id,
+        });
+    }
+
+    /// Drain the background native file picker (non-blocking, called once per frame).
+    fn drain_file_picker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.cropper.file_picker_rx.as_ref() else {
+            return;
+        };
+        let polled = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                None
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("文件选择器线程已退出".to_owned())),
+        };
+        let Some(result) = polled else {
+            return;
+        };
+        self.cropper.file_picker_rx = None;
+        match result {
+            Ok(Some(path)) => self.open_local_screenshot(ctx, &path),
+            Ok(None) => {}
+            Err(err) => self.set_toast(LogLevel::Warning, err),
+        }
+    }
+
+    fn spawn_file_picker(&mut self, ctx: &egui::Context) {
+        if self.cropper.file_picker_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = cropper::pick_image_file_dialog();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.cropper.file_picker_rx = Some(rx);
     }
 
     fn reload_manifest(&mut self) {
@@ -649,6 +911,7 @@ impl Maa5771App {
                     format!("已保存：{}", parts.join(" · "))
                 };
                 self.reload_manifest();
+                self.refresh_cropper_assets();
                 self.push_log(LogLevel::Success, "流程", summary.clone());
                 self.set_toast(LogLevel::Success, summary);
                 true
@@ -781,6 +1044,10 @@ impl Maa5771App {
                     self.cropper.target_rel_path = suggested_rel_path;
                     self.cropper.threshold = threshold.clamp(0.50, 0.98);
                     self.cropper.last_saved_info = None;
+                    self.cropper.tool_mode = CropperToolMode::Crop;
+                    self.cropper.reset_mask_editor();
+                    self.cropper.last_reco_test = None;
+                    self.cropper.last_reco_draw_tex = None;
                     self.cropper.return_target = Some(CropperReturnTarget {
                         node_name,
                         step_label: step_label.clone(),
@@ -798,16 +1065,142 @@ impl Maa5771App {
                         format!("框选目标后点击「保存并写回流程」即可绑定到「{step_label}」"),
                     );
                 }
+                FlowUiAction::JumpToCropperColor {
+                    node_name,
+                    step_label,
+                    method,
+                    lower,
+                    upper,
+                } => {
+                    self.cropper.tool_mode = CropperToolMode::ColorPicker;
+                    self.cropper.color_method = ColorSpaceMethod::from_cv_code(method);
+                    self.cropper.color_tolerance = self.cropper.color_method.default_tolerance();
+                    self.cropper.color_lower = lower;
+                    self.cropper.color_upper = upper;
+                    self.cropper.normalize_color_channels();
+                    self.cropper.mark_color_overlay_dirty();
+                    self.cropper.last_reco_test = None;
+                    self.cropper.last_reco_draw_tex = None;
+                    self.cropper.node_name = node_name.clone();
+                    self.cropper.return_target = Some(CropperReturnTarget {
+                        node_name,
+                        step_label: step_label.clone(),
+                    });
+                    self.refresh_cropper_assets();
+                    self.active_tab = AppTab::Cropper;
+                    if self.connection_state.is_connected()
+                        && !self.run_state.is_busy()
+                        && self.cropper.frame.is_none()
+                    {
+                        self.engine.send(EngineCommand::Screencap);
+                    }
+                    self.set_toast(
+                        LogLevel::Info,
+                        format!("取色后点击「写回流程 (ColorMatch)」即可绑定到「{step_label}」"),
+                    );
+                }
+                FlowUiAction::TestNodeRecognition {
+                    node_name,
+                    label,
+                    reco_type,
+                    reco_param_json,
+                    use_live_screencap,
+                    request_draw,
+                } => {
+                    if !self.runtime_state.is_ready() {
+                        self.set_toast(LogLevel::Warning, "MaaFramework 引擎尚未就绪");
+                        continue;
+                    }
+                    if self.run_state.is_busy() {
+                        self.set_toast(LogLevel::Warning, "当前有任务正在执行，暂时无法单步测试");
+                        continue;
+                    }
+                    if use_live_screencap {
+                        if !self.connection_state.is_connected() {
+                            self.set_toast(LogLevel::Warning, "实时截屏识别需要先连接游戏窗口");
+                            continue;
+                        }
+                    } else if self.cropper.frame.is_none() {
+                        self.set_toast(LogLevel::Warning, "请先在「取图」页载入或截取一张画面");
+                        continue;
+                    }
+                    let request_id = self.next_test_request_id;
+                    self.next_test_request_id = self.next_test_request_id.saturating_add(1);
+                    self.flow_ui
+                        .pending_reco_test_nodes
+                        .insert(node_name.clone());
+                    let (short_side, long_side, display_raw) = self.active_display_scaling();
+                    self.engine
+                        .send(EngineCommand::TestRecognition(RecognitionTestRequest {
+                            request_id,
+                            target: RecognitionTestTarget::FlowNode {
+                                node_name: node_name.clone(),
+                            },
+                            label,
+                            reco_type,
+                            reco_param_json,
+                            frame: if use_live_screencap {
+                                None
+                            } else {
+                                self.cropper.frame.clone()
+                            },
+                            use_live_screencap,
+                            display_short_side: short_side,
+                            display_long_side: long_side,
+                            display_raw,
+                            resource_label: self.active_resource_label(),
+                            bundle_paths: self.active_bundle_paths(),
+                            override_images: Vec::new(),
+                            request_draw,
+                        }));
+                }
+                FlowUiAction::TestNodeAction {
+                    node_name,
+                    label,
+                    action_type,
+                    action_param_json,
+                    box_rect,
+                    reco_detail_json,
+                } => {
+                    if !self.runtime_state.is_ready() {
+                        self.set_toast(LogLevel::Warning, "MaaFramework 引擎尚未就绪");
+                        continue;
+                    }
+                    if !self.connection_state.is_connected() {
+                        self.set_toast(LogLevel::Warning, "动作测试需要先连接游戏窗口");
+                        continue;
+                    }
+                    if self.run_state.is_busy() {
+                        self.set_toast(LogLevel::Warning, "当前有任务正在执行，暂时无法单步测试");
+                        continue;
+                    }
+                    let request_id = self.next_test_request_id;
+                    self.next_test_request_id = self.next_test_request_id.saturating_add(1);
+                    self.flow_ui
+                        .pending_action_test_nodes
+                        .insert(node_name.clone());
+                    self.engine
+                        .send(EngineCommand::TestAction(ActionTestRequest {
+                            request_id,
+                            node_name,
+                            label,
+                            action_type,
+                            action_param_json,
+                            box_rect,
+                            reco_detail_json,
+                            resource_label: self.active_resource_label(),
+                            bundle_paths: self.active_bundle_paths(),
+                        }));
+                }
                 FlowUiAction::OpenPipelineDir => {
                     let pipe_dir = self.active_pipeline_dir();
                     if let Err(err) = paths::open_in_file_manager(&pipe_dir) {
                         self.set_toast(LogLevel::Warning, err);
                     }
                 }
-                FlowUiAction::JumpToCropperColor { .. }
-                | FlowUiAction::TestNodeRecognition { .. }
-                | FlowUiAction::TestNodeAction { .. }
-                | FlowUiAction::OpenOcrModelDir { .. } => {}
+                FlowUiAction::OpenOcrModelDir { subdir } => {
+                    self.open_ocr_model_dir(&subdir);
+                }
                 FlowUiAction::Toast(level, msg) => {
                     self.set_toast(level, msg);
                 }
@@ -828,6 +1221,14 @@ impl Maa5771App {
         self.cropper.texture = Some(tex);
         self.cropper.selection = None;
         self.cropper.drag_anchor = None;
+        self.cropper.canvas_zoom = 1.0;
+        self.cropper.canvas_pan = Vec2::ZERO;
+        self.cropper.reset_mask_editor();
+        self.cropper.mark_color_overlay_dirty();
+        self.cropper.color_drag_anchor = None;
+        self.cropper.last_reco_test = None;
+        self.cropper.last_reco_draw_tex = None;
+        self.cropper.pending_reco_test = false;
     }
 
     fn open_local_screenshot(&mut self, ctx: &egui::Context, path: &Path) {
@@ -861,9 +1262,14 @@ impl Maa5771App {
         for evt in self.engine.drain_events() {
             match evt {
                 EngineEvent::RuntimeChanged(state) => {
-                    let became_ready = state.is_ready();
+                    let was_ready = self.runtime_state.is_ready();
                     self.runtime_state = state;
-                    if became_ready && self.pending_auto_load_resource {
+                    let is_ready = self.runtime_state.is_ready();
+                    if is_ready && (!was_ready || self.pending_auto_load_resource) {
+                        // Always re-apply the saved execution provider before (re)loading resources.
+                        self.apply_inference_backend();
+                    }
+                    if is_ready && self.pending_auto_load_resource {
                         self.pending_auto_load_resource = false;
                         self.request_load_resources();
                         self.request_discover_windows();
@@ -929,7 +1335,12 @@ impl Maa5771App {
                     self.last_run = Some(LastRunSummary { outcome, summary });
                     self.refresh_debug_images();
                 }
-                EngineEvent::RecognitionTested(_) | EngineEvent::ActionTested(_) => {}
+                EngineEvent::RecognitionTested(res) => {
+                    self.handle_recognition_tested(ctx, res);
+                }
+                EngineEvent::ActionTested(res) => {
+                    self.handle_action_tested(res);
+                }
                 EngineEvent::Log(entry) => {
                     self.logs.push(entry);
                     if self.logs.len() > MAX_LOG_ENTRIES {
@@ -939,6 +1350,61 @@ impl Maa5771App {
                 }
             }
         }
+    }
+
+    fn handle_recognition_tested(&mut self, ctx: &egui::Context, mut res: RecognitionTestResult) {
+        if let Some(frame) = res.captured_frame.take()
+            && (self.cropper.frame.is_none() || self.active_tab != AppTab::Cropper)
+        {
+            let dims = format!("{}×{}", frame.width, frame.height);
+            self.set_cropper_frame(ctx, frame, format!("单步测试实时截图 ({dims})"));
+        }
+        let draw_tex = res
+            .draw_png
+            .as_deref()
+            .and_then(|png| decode_draw_texture(ctx, "maa5771-reco-draw", png));
+        let (level, summary) = recognition_test_summary(&res);
+        match res.target.clone() {
+            RecognitionTestTarget::CropperPreview => {
+                self.cropper.pending_reco_test = false;
+                self.cropper.last_reco_draw_tex = draw_tex;
+                self.set_toast(level, summary.clone());
+                self.push_log(level, "识别测试", summary);
+                self.cropper.last_reco_test = Some(res);
+            }
+            RecognitionTestTarget::FlowNode { node_name } => {
+                self.flow_ui.pending_reco_test_nodes.remove(&node_name);
+                match draw_tex {
+                    Some(tex) => {
+                        self.flow_ui
+                            .reco_test_textures
+                            .insert(node_name.clone(), tex);
+                    }
+                    None => {
+                        self.flow_ui.reco_test_textures.remove(&node_name);
+                    }
+                }
+                self.set_toast(level, summary.clone());
+                self.push_log(level, "识别测试", summary);
+                self.flow_ui.reco_test_results.insert(node_name, res);
+            }
+        }
+    }
+
+    fn handle_action_tested(&mut self, res: ActionTestResult) {
+        self.flow_ui
+            .pending_action_test_nodes
+            .remove(&res.node_name);
+        let level = if res.success {
+            LogLevel::Success
+        } else {
+            LogLevel::Error
+        };
+        self.set_toast(level, res.message.clone());
+        self.push_log(level, "动作测试", res.message.clone());
+        self.flow_ui
+            .action_test_results
+            .insert(res.node_name.clone(), res);
     }
 
     fn hero_mood(&self) -> (MascotId, &'static str, String, Color32) {
@@ -1440,7 +1906,77 @@ impl Maa5771App {
         ui.add_space(12.0);
         self.render_action_bar_card(ui);
         ui.add_space(12.0);
+        if !self.ocr_issues.is_empty() {
+            self.render_ocr_issue_card(ui);
+            ui.add_space(12.0);
+        }
         self.render_task_queue_card(ui);
+    }
+
+    /// File-level PPOCR warning banner shown above the task queue.
+    fn render_ocr_issue_card(&mut self, ui: &mut egui::Ui) {
+        let issues = self.ocr_issues.clone();
+        let mut open_dir: Option<String> = None;
+        let mut rescan = false;
+
+        egui::Frame::new()
+            .fill(theme::orange().gamma_multiply(0.08))
+            .stroke(Stroke::new(1.2, theme::orange().gamma_multiply(0.55)))
+            .corner_radius(16.0)
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(ui, "OCR 模型缺失", theme::orange());
+                    ui.label(
+                        RichText::new("部分含 OCR 识别的节点缺少 PPOCR 模型文件，运行时会识别失败")
+                            .size(13.0)
+                            .strong(),
+                    );
+                });
+                ui.add_space(6.0);
+                for issue in &issues {
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, issue.health.badge_label(), theme::orange());
+                        ui.label(
+                            RichText::new(issue.summary_zh())
+                                .size(11.5)
+                                .color(theme::secondary_label()),
+                        );
+                    });
+                    ui.add_space(2.0);
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme::secondary_button("打开 OCR 模型目录")).clicked() {
+                        open_dir = Some(
+                            issues
+                                .first()
+                                .map(|i| i.model_subdir.clone())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if ui.add(theme::secondary_button("重新检测")).clicked() {
+                        rescan = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "提示：MaaFramework v6 PPOCR 需要 det.onnx + rec.onnx + keys.txt；若节点全部为 only_rec: true，则只需 rec.onnx + keys.txt。",
+                    )
+                    .size(11.0)
+                    .color(theme::tertiary_label()),
+                );
+            });
+
+        if let Some(subdir) = open_dir {
+            self.open_ocr_model_dir(&subdir);
+        }
+        if rescan {
+            self.refresh_cropper_assets();
+            self.set_toast(LogLevel::Info, "已重新检测 OCR 模型完整性");
+        }
     }
 
     fn render_run_hero(&self, ui: &mut egui::Ui) {
@@ -2632,7 +3168,7 @@ impl Maa5771App {
 
         ui.add_space(12.0);
 
-        // Source controls & interactive canvas.
+        // Source controls, tool selector & interactive canvas.
         theme::card().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let can_cap = self.runtime_state.is_ready()
@@ -2649,7 +3185,7 @@ impl Maa5771App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cropper.local_path_input)
                         .hint_text("或输入本地 PNG/JPG 路径（亦可直接拖入窗口）")
-                        .desired_width(310.0),
+                        .desired_width(300.0),
                 );
                 if ui.add(theme::secondary_button("载入图片")).clicked() {
                     let p = PathBuf::from(self.cropper.local_path_input.trim());
@@ -2657,10 +3193,30 @@ impl Maa5771App {
                         self.open_local_screenshot(&ctx, &p);
                     }
                 }
+                let picker_busy = self.cropper.file_picker_rx.is_some();
+                if ui
+                    .add_enabled(
+                        !picker_busy,
+                        theme::secondary_button(if picker_busy {
+                            "选择中…"
+                        } else {
+                            "选择图片文件…"
+                        }),
+                    )
+                    .on_hover_text("调用系统文件选择器（后台线程，不阻塞界面）")
+                    .clicked()
+                {
+                    self.spawn_file_picker(&ctx);
+                }
                 if self.cropper.selection.is_some()
                     && ui.add(theme::small_danger_button("清除框选")).clicked()
                 {
                     self.cropper.selection = None;
+                    self.cropper.drag_anchor = None;
+                    self.cropper.reset_mask_editor();
+                    self.cropper.mark_color_overlay_dirty();
+                    self.cropper.last_reco_test = None;
+                    self.cropper.last_reco_draw_tex = None;
                 }
             });
 
@@ -2675,172 +3231,15 @@ impl Maa5771App {
 
             ui.add_space(8.0);
 
-            if let (Some(frame), Some(tex)) = (&self.cropper.frame, &self.cropper.texture) {
-                let img_w = frame.width as f32;
-                let img_h = frame.height as f32;
-                let max_w = ui.available_width().max(320.0);
-                let max_h = 460.0_f32;
-                let scale = (max_w / img_w).min(max_h / img_h).min(1.5);
-                let disp_size = Vec2::new((img_w * scale).max(1.0), (img_h * scale).max(1.0));
-
-                let (rect, resp) = ui.allocate_exact_size(disp_size, Sense::click_and_drag());
-                ui.painter().image(
-                    tex.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    4.0,
-                    Stroke::new(1.0, theme::separator()),
-                    egui::StrokeKind::Inside,
-                );
-
-                let to_img = |pos: egui::Pos2| -> (f32, f32) {
-                    (
-                        ((pos.x - rect.min.x) / scale).clamp(0.0, img_w),
-                        ((pos.y - rect.min.y) / scale).clamp(0.0, img_h),
-                    )
-                };
-
-                if resp.drag_started()
-                    && let Some(pos) = resp.interact_pointer_pos()
-                {
-                    self.cropper.drag_anchor = Some(to_img(pos));
-                }
-                if resp.dragged()
-                    && let (Some((ax, ay)), Some(pos)) =
-                        (self.cropper.drag_anchor, resp.interact_pointer_pos())
-                {
-                    let (bx, by) = to_img(pos);
-                    self.cropper.selection =
-                        PixelRect::from_points(ax, ay, bx, by, frame.width, frame.height);
-                }
-                if resp.drag_stopped() {
-                    self.cropper.drag_anchor = None;
-                }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-                }
-
-                if let Some(sel) = self.cropper.selection {
-                    let sel_rect = egui::Rect::from_min_size(
-                        rect.min + Vec2::new(sel.x as f32 * scale, sel.y as f32 * scale),
-                        Vec2::new(sel.width as f32 * scale, sel.height as f32 * scale),
-                    );
-                    // Dim outside region for crisp focus.
-                    let dim = Color32::from_black_alpha(96);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            rect.min,
-                            egui::Pos2::new(rect.max.x, sel_rect.min.y),
-                        ),
-                        0.0,
-                        dim,
-                    );
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::Pos2::new(rect.min.x, sel_rect.max.y),
-                            rect.max,
-                        ),
-                        0.0,
-                        dim,
-                    );
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::Pos2::new(rect.min.x, sel_rect.min.y),
-                            egui::Pos2::new(sel_rect.min.x, sel_rect.max.y),
-                        ),
-                        0.0,
-                        dim,
-                    );
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::Pos2::new(sel_rect.max.x, sel_rect.min.y),
-                            egui::Pos2::new(rect.max.x, sel_rect.max.y),
-                        ),
-                        0.0,
-                        dim,
-                    );
-                    ui.painter().rect_stroke(
-                        sel_rect,
-                        0.0,
-                        Stroke::new(2.0, theme::gold()),
-                        egui::StrokeKind::Outside,
-                    );
-
-                    // Draw padded ROI preview dashed/tinted box if enabled.
-                    if self.cropper.include_roi && self.cropper.roi_padding > 0 {
-                        let roi_px =
-                            sel.expanded(self.cropper.roi_padding, frame.width, frame.height);
-                        let roi_rect = egui::Rect::from_min_size(
-                            rect.min + Vec2::new(roi_px.x as f32 * scale, roi_px.y as f32 * scale),
-                            Vec2::new(roi_px.width as f32 * scale, roi_px.height as f32 * scale),
-                        );
-                        ui.painter().rect_stroke(
-                            roi_rect,
-                            0.0,
-                            Stroke::new(1.2, theme::blue().gamma_multiply(0.85)),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-
-                    // Tag badge with pixel dimensions.
-                    let badge_text = format!("{}×{}", sel.width, sel.height);
-                    let badge_pos = egui::Pos2::new(
-                        sel_rect.min.x,
-                        (sel_rect.min.y - 18.0).max(rect.min.y + 2.0),
-                    );
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(badge_pos, Vec2::new(72.0, 16.0)),
-                        4.0,
-                        Color32::from_black_alpha(190),
-                    );
-                    ui.painter().text(
-                        badge_pos + Vec2::new(6.0, 8.0),
-                        egui::Align2::LEFT_CENTER,
-                        badge_text,
-                        egui::FontId::monospace(10.5),
-                        theme::gold(),
-                    );
-                }
-
-                // Numeric fine-tuning row.
-                let fw = frame.width;
-                let fh = frame.height;
-                if let Some(sel) = &mut self.cropper.selection {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("框选微调：")
-                                .size(12.0)
-                                .color(theme::secondary_label()),
-                        );
-                        ui.label("X");
-                        ui.add(egui::DragValue::new(&mut sel.x).range(0..=fw.saturating_sub(1)));
-                        ui.label("Y");
-                        ui.add(egui::DragValue::new(&mut sel.y).range(0..=fh.saturating_sub(1)));
-                        ui.label("W");
-                        ui.add(egui::DragValue::new(&mut sel.width).range(1..=fw));
-                        ui.label("H");
-                        ui.add(egui::DragValue::new(&mut sel.height).range(1..=fh));
-                        if let Some(clamped) = sel.clamped(fw, fh) {
-                            *sel = clamped;
-                        }
-                        if let Some(target_short) = short_side {
-                            let scaled = sel.scaled_to_short_side(fw, fh, target_short);
-                            ui.label(
-                                RichText::new(format!(
-                                    "→ {target_short}p 换算: {:?}",
-                                    scaled.as_array()
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::tertiary_label()),
-                            );
-                        }
-                    });
+            if self.cropper.frame.is_some() && self.cropper.texture.is_some() {
+                self.render_cropper_tool_selector(ui);
+                ui.add_space(6.0);
+                self.render_cropper_canvas(ui);
+                ui.add_space(6.0);
+                match self.cropper.tool_mode {
+                    CropperToolMode::Crop => self.render_cropper_selection_editor(ui),
+                    CropperToolMode::MaskBrush => self.render_cropper_mask_panel(ui),
+                    CropperToolMode::ColorPicker => self.render_cropper_color_panel(ui),
                 }
             } else {
                 theme::subtle_card().show(ui, |ui| {
@@ -2925,17 +3324,32 @@ impl Maa5771App {
                     egui::Slider::new(&mut self.cropper.threshold, 0.50..=0.98).fixed_decimals(2),
                 );
                 ui.add_space(8.0);
-                ui.checkbox(&mut self.cropper.include_roi, "导出 ROI");
+                if ui
+                    .checkbox(&mut self.cropper.include_roi, "导出 ROI")
+                    .changed()
+                {
+                    self.cropper.mark_color_overlay_dirty();
+                }
                 if self.cropper.include_roi {
                     ui.label("外扩 px");
-                    ui.add(egui::DragValue::new(&mut self.cropper.roi_padding).range(0..=240));
+                    if ui
+                        .add(egui::DragValue::new(&mut self.cropper.roi_padding).range(0..=240))
+                        .changed()
+                    {
+                        self.cropper.mark_color_overlay_dirty();
+                    }
                 }
                 if let Some(ss) = short_side {
                     ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut self.cropper.resize_to_short_side,
-                        format!("按 {ss}p 等比缩放保存"),
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.cropper.resize_to_short_side,
+                            format!("按 {ss}p 等比缩放保存"),
+                        )
+                        .changed()
+                    {
+                        self.cropper.mark_color_overlay_dirty();
+                    }
                 }
             });
 
@@ -2968,110 +3382,45 @@ impl Maa5771App {
 
             ui.add_space(8.0);
             let return_target = self.cropper.return_target.clone();
+            let can_save = self.cropper.frame.is_some()
+                && self.cropper.selection.is_some()
+                && path_check.is_ok();
+            let mask_active = self
+                .cropper
+                .mask_editor
+                .as_ref()
+                .is_some_and(cropper::TemplateMaskEditor::has_mask)
+                && self.cropper.mask_source_key
+                    == self.cropper.selection.map(|sel| {
+                        (
+                            sel,
+                            if self.cropper.resize_to_short_side {
+                                short_side
+                            } else {
+                                None
+                            },
+                        )
+                    });
+            let mut save_only = false;
+            let mut save_and_write_back = false;
             ui.horizontal_wrapped(|ui| {
-                let can_save = self.cropper.frame.is_some()
-                    && self.cropper.selection.is_some()
-                    && path_check.is_ok();
-
-                if let Some(target) = &return_target
+                if mask_active {
+                    status_pill(ui, "将保存为 green_mask 模板", theme::green());
+                }
+                if return_target.is_some()
                     && ui
                         .add_enabled(can_save, theme::primary_button("保存并写回流程"))
                         .clicked()
-                    && let (Some(frame), Some(sel)) = (&self.cropper.frame, self.cropper.selection)
                 {
-                    let resize = if self.cropper.resize_to_short_side {
-                        short_side
-                    } else {
-                        None
-                    };
-                    match cropper::save_cropped_png(
-                        frame.width,
-                        frame.height,
-                        &frame.rgba,
-                        sel,
-                        &image_root,
-                        &self.cropper.target_rel_path,
-                        resize,
-                    ) {
-                        Ok((rel, dest, fw, fh)) => {
-                            let msg = format!("已保存 {rel} ({fw}×{fh})");
-                            self.cropper.last_saved_info =
-                                Some(format!("{msg} → {}", dest.display()));
-                            self.push_log(LogLevel::Success, "取图", msg);
-                            self.ensure_flow_workspace_loaded();
-                            let applied = self.flow_ui.workspace.as_mut().is_some_and(|ws| {
-                                ws.apply_cropped_template(
-                                    &target.node_name,
-                                    &rel,
-                                    computed_roi.map(|r| r.as_array().map(|v| v as i32)),
-                                    self.cropper.threshold as f64,
-                                )
-                            });
-                            if applied {
-                                self.flow_ui.expanded_nodes.insert(target.node_name.clone());
-                                self.save_flow_workspace_and_reload();
-                                self.cropper.return_target = None;
-                                self.active_tab = AppTab::Flow;
-                                self.set_toast(
-                                    LogLevel::Success,
-                                    format!("已保存 {rel} 并写回步骤「{}」", target.step_label),
-                                );
-                            } else {
-                                self.refresh_cropper_assets();
-                                self.set_toast(
-                                    LogLevel::Warning,
-                                    format!(
-                                        "图片已保存，但未找到节点 {}（可能已被重命名或删除）",
-                                        target.node_name
-                                    ),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            self.push_log(LogLevel::Error, "取图", err.clone());
-                            self.set_toast(LogLevel::Error, err);
-                        }
-                    }
+                    save_and_write_back = true;
                 }
-
                 let save_btn = if return_target.is_some() {
                     theme::secondary_button("仅保存为 PNG 模板").min_size(Vec2::new(138.0, 40.0))
                 } else {
                     theme::primary_button("保存为 PNG 模板")
                 };
-                if ui.add_enabled(can_save, save_btn).clicked()
-                    && let (Some(frame), Some(sel)) = (&self.cropper.frame, self.cropper.selection)
-                {
-                    let resize = if self.cropper.resize_to_short_side {
-                        short_side
-                    } else {
-                        None
-                    };
-                    match cropper::save_cropped_png(
-                        frame.width,
-                        frame.height,
-                        &frame.rgba,
-                        sel,
-                        &image_root,
-                        &self.cropper.target_rel_path,
-                        resize,
-                    ) {
-                        Ok((rel, dest, fw, fh)) => {
-                            let msg = format!("已保存 {rel} ({fw}×{fh})");
-                            self.cropper.last_saved_info =
-                                Some(format!("{msg} → {}", dest.display()));
-                            self.push_log(LogLevel::Success, "取图", msg.clone());
-                            self.set_toast(LogLevel::Success, msg);
-                            self.refresh_cropper_assets();
-                            if self.runtime_state.is_ready() && !self.run_state.is_busy() {
-                                self.request_load_resources();
-                            }
-                        }
-                        Err(err) => {
-                            self.push_log(LogLevel::Error, "取图", err.clone());
-                            self.set_toast(LogLevel::Error, err);
-                        }
-                    }
+                if ui.add_enabled(can_save, save_btn).clicked() {
+                    save_only = true;
                 }
                 if ui
                     .add(theme::secondary_button("复制 JSON 片段").min_size(Vec2::new(124.0, 40.0)))
@@ -3081,6 +3430,13 @@ impl Maa5771App {
                     self.set_toast(LogLevel::Success, "已复制 TemplateMatch JSON 到剪贴板");
                 }
             });
+
+            if save_only {
+                self.save_cropper_template(&image_root, short_side, false);
+            }
+            if save_and_write_back {
+                self.save_cropper_template(&image_root, short_side, true);
+            }
 
             if let Some(info) = &self.cropper.last_saved_info {
                 ui.add_space(4.0);
@@ -3125,6 +3481,1595 @@ impl Maa5771App {
                 }
             }
         });
+        ui.add_space(12.0);
+        self.render_cropper_live_test(ui);
+    }
+
+    // -----------------------------------------------------------------------
+    // Cropper canvas, green-mask brush, ColorMatch picker & live test
+    // -----------------------------------------------------------------------
+
+    fn render_cropper_tool_selector(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("工具")
+                    .size(12.0)
+                    .color(theme::secondary_label()),
+            );
+            for mode in CropperToolMode::ALL {
+                let selected = self.cropper.tool_mode == mode;
+                let button =
+                    egui::Button::new(RichText::new(mode.label()).size(12.0).color(if selected {
+                        Color32::WHITE
+                    } else {
+                        theme::secondary_label()
+                    }))
+                    .fill(if selected {
+                        theme::blue()
+                    } else {
+                        theme::control_fill()
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            theme::blue()
+                        } else {
+                            theme::separator()
+                        },
+                    ))
+                    .corner_radius(10.0)
+                    .min_size(Vec2::new(104.0, 28.0));
+                if ui.add(button).on_hover_text(mode.hint()).clicked() && !selected {
+                    self.cropper.tool_mode = mode;
+                    self.cropper.drag_anchor = None;
+                    self.cropper.color_drag_anchor = None;
+                    self.cropper.mark_color_overlay_dirty();
+                }
+            }
+            ui.label(
+                RichText::new(self.cropper.tool_mode.hint())
+                    .size(11.0)
+                    .color(theme::tertiary_label()),
+            );
+        });
+    }
+
+    /// Zoom the cropper canvas around the viewport center, keeping the pan ratio consistent.
+    fn cropper_zoom_to(&mut self, new_zoom: f32) {
+        let new_zoom = new_zoom.clamp(CROPPER_ZOOM_MIN, CROPPER_ZOOM_MAX);
+        let old_zoom = self.cropper.canvas_zoom;
+        if old_zoom <= 0.0 || (new_zoom - old_zoom).abs() <= f32::EPSILON {
+            return;
+        }
+        self.cropper.canvas_pan *= new_zoom / old_zoom;
+        self.cropper.canvas_zoom = new_zoom;
+    }
+
+    fn render_cropper_canvas(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.cropper.tool_mode == CropperToolMode::ColorPicker {
+            self.refresh_color_overlay(&ctx);
+        }
+
+        // Zoom / pan toolbar.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(theme::secondary_button("-"))
+                .on_hover_text("缩小")
+                .clicked()
+            {
+                let zoom = self.cropper.canvas_zoom / 1.25;
+                self.cropper_zoom_to(zoom);
+            }
+            let percent = format!("{:.0}%", self.cropper.canvas_zoom * 100.0);
+            if ui
+                .add(theme::secondary_button(&percent))
+                .on_hover_text("恢复 100%（适配比例）")
+                .clicked()
+            {
+                self.cropper_zoom_to(1.0);
+                self.cropper.canvas_pan = Vec2::ZERO;
+            }
+            if ui
+                .add(theme::secondary_button("适应"))
+                .on_hover_text("缩放到画面适配")
+                .clicked()
+            {
+                self.cropper_zoom_to(1.0);
+                self.cropper.canvas_pan = Vec2::ZERO;
+            }
+            if ui
+                .add(theme::secondary_button("+"))
+                .on_hover_text("放大")
+                .clicked()
+            {
+                let zoom = self.cropper.canvas_zoom * 1.25;
+                self.cropper_zoom_to(zoom);
+            }
+            ui.add_space(8.0);
+            let mut pan_mode = self.cropper.pan_mode;
+            if theme::switch(ui, &mut pan_mode).changed() {
+                self.cropper.pan_mode = pan_mode;
+            }
+            ui.label("平移画布");
+            ui.label(
+                RichText::new("（也可按住空格或鼠标中键拖拽 / Ctrl + 滚轮缩放）")
+                    .size(11.0)
+                    .color(theme::tertiary_label()),
+            );
+        });
+
+        let Some((img_w, img_h)) = self.cropper.frame.as_ref().map(|f| (f.width, f.height)) else {
+            return;
+        };
+        let Some(tex_id) = self.cropper.texture.as_ref().map(|t| t.id()) else {
+            return;
+        };
+        let img_w_f = img_w.max(1) as f32;
+        let img_h_f = img_h.max(1) as f32;
+
+        let avail_w = ui.available_width().max(320.0);
+        let (canvas_rect, resp) = ui.allocate_exact_size(
+            Vec2::new(avail_w, CROPPER_CANVAS_HEIGHT),
+            Sense::click_and_drag(),
+        );
+        let painter = ui.painter().with_clip_rect(canvas_rect);
+        painter.rect_filled(canvas_rect, 8.0, theme::surface_muted());
+
+        let inner = canvas_rect.shrink(8.0);
+        let fit_scale = (inner.width() / img_w_f)
+            .min(inner.height() / img_h_f)
+            .clamp(0.01, 2.0);
+        let scale = (fit_scale * self.cropper.canvas_zoom).max(0.005);
+        let image_rect = egui::Rect::from_center_size(
+            canvas_rect.center() + self.cropper.canvas_pan,
+            Vec2::new(img_w_f * scale, img_h_f * scale),
+        );
+        let unit_uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0));
+        painter.image(tex_id, image_rect, unit_uv, Color32::WHITE);
+
+        let to_img = |pos: egui::Pos2| -> (f32, f32) {
+            (
+                ((pos.x - image_rect.min.x) / scale).clamp(0.0, img_w_f),
+                ((pos.y - image_rect.min.y) / scale).clamp(0.0, img_h_f),
+            )
+        };
+        let to_screen_rect = |r: PixelRect| -> egui::Rect {
+            egui::Rect::from_min_size(
+                image_rect.min + Vec2::new(r.x as f32 * scale, r.y as f32 * scale),
+                Vec2::new(r.width as f32 * scale, r.height as f32 * scale),
+            )
+        };
+
+        // Ctrl + scroll / pinch zoom while hovering the canvas.
+        if resp.hovered() {
+            let zoom_delta = ui.input(|i| i.zoom_delta());
+            if (zoom_delta - 1.0).abs() > 0.0005 {
+                let zoom = self.cropper.canvas_zoom * zoom_delta;
+                self.cropper_zoom_to(zoom);
+            }
+        }
+        let space_held = ui.input(|i| i.key_down(egui::Key::Space));
+        let middle_held = ui.input(|i| i.pointer.middle_down());
+        let panning = self.cropper.pan_mode || space_held || middle_held;
+        if panning && resp.dragged() {
+            self.cropper.canvas_pan += resp.drag_delta();
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(if panning {
+                if resp.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                }
+            } else {
+                egui::CursorIcon::Crosshair
+            });
+        }
+
+        // Tool-specific pointer interaction.
+        let mut sample_request: Option<ColorSampleRequest> = None;
+        if !panning {
+            match self.cropper.tool_mode {
+                CropperToolMode::Crop => {
+                    if resp.drag_started()
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        self.cropper.drag_anchor = Some(to_img(pos));
+                    }
+                    if resp.dragged()
+                        && let (Some(anchor), Some(pos)) =
+                            (self.cropper.drag_anchor, resp.interact_pointer_pos())
+                    {
+                        let (bx, by) = to_img(pos);
+                        let next = PixelRect::from_points(anchor.0, anchor.1, bx, by, img_w, img_h);
+                        if next != self.cropper.selection {
+                            self.cropper.selection = next;
+                            self.cropper.reset_mask_editor();
+                            self.cropper.mark_color_overlay_dirty();
+                            self.cropper.last_reco_test = None;
+                            self.cropper.last_reco_draw_tex = None;
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.cropper.drag_anchor = None;
+                    }
+                }
+                CropperToolMode::ColorPicker => {
+                    if resp.drag_started()
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        self.cropper.color_drag_anchor = Some(to_img(pos));
+                    }
+                    if resp.dragged()
+                        && let (Some(anchor), Some(pos)) =
+                            (self.cropper.color_drag_anchor, resp.interact_pointer_pos())
+                    {
+                        let (bx, by) = to_img(pos);
+                        if let Some(rect) =
+                            PixelRect::from_points(anchor.0, anchor.1, bx, by, img_w, img_h)
+                            && (rect.width >= 4 || rect.height >= 4)
+                        {
+                            self.cropper.selection = Some(rect);
+                        }
+                    }
+                    if resp.clicked()
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        let (x, y) = to_img(pos);
+                        sample_request = Some(ColorSampleRequest::Pixel(
+                            (x.floor() as u32).min(img_w.saturating_sub(1)),
+                            (y.floor() as u32).min(img_h.saturating_sub(1)),
+                        ));
+                    }
+                    if resp.drag_stopped()
+                        && let (Some(anchor), Some(pos)) = (
+                            self.cropper.color_drag_anchor.take(),
+                            resp.interact_pointer_pos(),
+                        )
+                    {
+                        let (bx, by) = to_img(pos);
+                        sample_request = match PixelRect::from_points(
+                            anchor.0, anchor.1, bx, by, img_w, img_h,
+                        ) {
+                            Some(rect) if rect.width >= 4 || rect.height >= 4 => {
+                                self.cropper.selection = Some(rect);
+                                Some(ColorSampleRequest::Rect(rect))
+                            }
+                            _ => Some(ColorSampleRequest::Pixel(
+                                (bx.floor() as u32).min(img_w.saturating_sub(1)),
+                                (by.floor() as u32).min(img_h.saturating_sub(1)),
+                            )),
+                        };
+                    }
+                }
+                CropperToolMode::MaskBrush => {}
+            }
+        }
+        if let Some(request) = sample_request {
+            self.apply_color_sample(request);
+        }
+
+        // ColorMatch live overlay (painted over the source frame).
+        if self.cropper.tool_mode == CropperToolMode::ColorPicker
+            && self.cropper.color_show_overlay
+            && let Some(overlay) = self.cropper.color_overlay_texture.as_ref()
+        {
+            painter.image(overlay.id(), image_rect, unit_uv, Color32::WHITE);
+        }
+
+        // Selection, ROI and live-test overlays.
+        if let Some(sel) = self.cropper.selection {
+            let sel_rect = to_screen_rect(sel).intersect(canvas_rect);
+            if self.cropper.tool_mode != CropperToolMode::ColorPicker {
+                let dim = Color32::from_black_alpha(96);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        canvas_rect.min,
+                        egui::Pos2::new(canvas_rect.max.x, sel_rect.min.y),
+                    ),
+                    0.0,
+                    dim,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(canvas_rect.min.x, sel_rect.max.y),
+                        canvas_rect.max,
+                    ),
+                    0.0,
+                    dim,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(canvas_rect.min.x, sel_rect.min.y),
+                        egui::Pos2::new(sel_rect.min.x, sel_rect.max.y),
+                    ),
+                    0.0,
+                    dim,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::Pos2::new(sel_rect.max.x, sel_rect.min.y),
+                        egui::Pos2::new(canvas_rect.max.x, sel_rect.max.y),
+                    ),
+                    0.0,
+                    dim,
+                );
+            }
+            painter.rect_stroke(
+                sel_rect,
+                0.0,
+                Stroke::new(2.0, theme::gold()),
+                egui::StrokeKind::Outside,
+            );
+            if self.cropper.include_roi && self.cropper.roi_padding > 0 {
+                let roi_rect = to_screen_rect(sel.expanded(self.cropper.roi_padding, img_w, img_h));
+                painter.rect_stroke(
+                    roi_rect,
+                    0.0,
+                    Stroke::new(1.2, theme::blue().gamma_multiply(0.85)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            let badge_pos = egui::Pos2::new(
+                sel_rect.min.x,
+                (sel_rect.min.y - 18.0).max(canvas_rect.min.y + 2.0),
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(badge_pos, Vec2::new(72.0, 16.0)),
+                4.0,
+                Color32::from_black_alpha(190),
+            );
+            painter.text(
+                badge_pos + Vec2::new(6.0, 8.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}×{}", sel.width, sel.height),
+                egui::FontId::monospace(10.5),
+                theme::gold(),
+            );
+        }
+
+        if let Some(result) = self.cropper.last_reco_test.as_ref()
+            && result.ok
+        {
+            let (scaled_w, scaled_h) = result.scaled_resolution;
+            let back_x = if scaled_w > 0 {
+                img_w_f / scaled_w as f32
+            } else {
+                1.0
+            };
+            let back_y = if scaled_h > 0 {
+                img_h_f / scaled_h as f32
+            } else {
+                1.0
+            };
+            for candidate in &result.candidates {
+                let rect = (
+                    candidate.box_rect[0].max(0) as f32 * back_x,
+                    candidate.box_rect[1].max(0) as f32 * back_y,
+                    candidate.box_rect[2].max(0) as f32 * back_x,
+                    candidate.box_rect[3].max(0) as f32 * back_y,
+                );
+                if rect.2 < 1.0 || rect.3 < 1.0 {
+                    continue;
+                }
+                let hit_rect = egui::Rect::from_min_size(
+                    image_rect.min + Vec2::new(rect.0 * scale, rect.1 * scale),
+                    Vec2::new(rect.2 * scale, rect.3 * scale),
+                );
+                let (color, width) = if candidate.is_best {
+                    (theme::green(), 2.0)
+                } else {
+                    (theme::orange(), 1.2)
+                };
+                painter.rect_stroke(
+                    hit_rect,
+                    0.0,
+                    Stroke::new(width, color),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+
+        painter.rect_stroke(
+            canvas_rect,
+            8.0,
+            Stroke::new(1.0, theme::separator()),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    /// Numeric fine-tuning of the current crop rectangle.
+    fn render_cropper_selection_editor(&mut self, ui: &mut egui::Ui) {
+        let Some((frame_w, frame_h)) = self.cropper.frame.as_ref().map(|f| (f.width, f.height))
+        else {
+            return;
+        };
+        let Some(current) = self.cropper.selection else {
+            ui.label(
+                RichText::new("在画面上拖拽即可框选模板区域（可按住空格平移、Ctrl + 滚轮缩放）")
+                    .size(11.5)
+                    .color(theme::tertiary_label()),
+            );
+            return;
+        };
+        let short_side = self.active_display_short_side();
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("框选微调：")
+                    .size(12.0)
+                    .color(theme::secondary_label()),
+            );
+            let Some(sel) = self.cropper.selection.as_mut() else {
+                return;
+            };
+            ui.label("X");
+            if ui
+                .add(egui::DragValue::new(&mut sel.x).range(0..=frame_w.saturating_sub(1)))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("Y");
+            if ui
+                .add(egui::DragValue::new(&mut sel.y).range(0..=frame_h.saturating_sub(1)))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("W");
+            if ui
+                .add(egui::DragValue::new(&mut sel.width).range(1..=frame_w))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label("H");
+            if ui
+                .add(egui::DragValue::new(&mut sel.height).range(1..=frame_h))
+                .changed()
+            {
+                changed = true;
+            }
+            if let Some(clamped) = sel.clamped(frame_w, frame_h)
+                && clamped != *sel
+            {
+                *sel = clamped;
+                changed = true;
+            }
+            if let Some(target_short) = short_side {
+                let scaled = sel.scaled_to_short_side(frame_w, frame_h, target_short);
+                ui.label(
+                    RichText::new(format!("→ {target_short}p 换算: {:?}", scaled.as_array()))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::tertiary_label()),
+                );
+            }
+        });
+        if changed && self.cropper.selection != Some(current) {
+            self.cropper.reset_mask_editor();
+            self.cropper.mark_color_overlay_dirty();
+            self.cropper.last_reco_test = None;
+            self.cropper.last_reco_draw_tex = None;
+        }
+    }
+
+    fn refresh_mask_texture(&mut self, ctx: &egui::Context) {
+        let Some(editor) = self.cropper.mask_editor.as_ref() else {
+            self.cropper.mask_texture = None;
+            return;
+        };
+        let size = [editor.width() as usize, editor.height() as usize];
+        let preview = egui::ColorImage::from_rgba_unmultiplied(size, &editor.preview_rgba());
+        self.cropper.mask_texture = Some(ctx.load_texture(
+            "maa5771-mask-preview",
+            preview,
+            egui::TextureOptions::NEAREST,
+        ));
+    }
+
+    fn render_cropper_mask_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(6.0);
+        let Some(selection) = self.cropper.selection else {
+            page_subtle_card(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "请先切回「框选模板」在画面上框选一个区域，再进行绿幕忽略区涂抹。",
+                    )
+                    .size(12.5)
+                    .color(theme::orange()),
+                );
+            });
+            return;
+        };
+        let target_short = if self.cropper.resize_to_short_side {
+            self.active_display_short_side()
+        } else {
+            None
+        };
+        let source_key = (selection, target_short);
+        if self.cropper.mask_editor.is_none() || self.cropper.mask_source_key != Some(source_key) {
+            let built = self.cropper.frame.as_ref().map(|frame| {
+                TemplateMaskEditor::from_cropped_rgba(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    selection,
+                    target_short,
+                )
+            });
+            match built {
+                Some(Ok(editor)) => {
+                    self.cropper.mask_editor = Some(editor);
+                    self.cropper.mask_source_key = Some(source_key);
+                    self.cropper.mask_texture = None;
+                    self.cropper.mask_last_pos = None;
+                }
+                Some(Err(err)) => {
+                    self.push_log(LogLevel::Error, "取图", err.clone());
+                    self.set_toast(LogLevel::Error, err);
+                    return;
+                }
+                None => return,
+            }
+        }
+        if self.cropper.mask_texture.is_none() {
+            self.refresh_mask_texture(&ctx);
+        }
+
+        let (editor_w, editor_h, has_mask, can_undo, can_redo) =
+            match self.cropper.mask_editor.as_ref() {
+                Some(editor) => (
+                    editor.width(),
+                    editor.height(),
+                    editor.has_mask(),
+                    editor.can_undo(),
+                    editor.can_redo(),
+                ),
+                None => return,
+            };
+        let mut reset_crop = false;
+        let mut mask_changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("绿幕忽略区涂抹").size(13.5).strong());
+            status_pill(
+                ui,
+                if has_mask {
+                    "已启用 green_mask"
+                } else {
+                    "尚未涂抹"
+                },
+                if has_mask {
+                    theme::green()
+                } else {
+                    theme::tertiary_label()
+                },
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(!self.cropper.mask_erase_mode, "涂抹忽略区 (纯绿)")
+                .clicked()
+            {
+                self.cropper.mask_erase_mode = false;
+            }
+            if ui
+                .selectable_label(self.cropper.mask_erase_mode, "橡皮擦 (恢复)")
+                .clicked()
+            {
+                self.cropper.mask_erase_mode = true;
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("笔刷半径")
+                    .size(12.0)
+                    .color(theme::secondary_label()),
+            );
+            ui.add(egui::Slider::new(&mut self.cropper.mask_brush_radius, 1..=24).suffix(" px"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(can_undo, theme::secondary_button("撤销"))
+                .clicked()
+                && let Some(editor) = self.cropper.mask_editor.as_mut()
+            {
+                editor.undo();
+                mask_changed = true;
+            }
+            if ui
+                .add_enabled(can_redo, theme::secondary_button("重做"))
+                .clicked()
+                && let Some(editor) = self.cropper.mask_editor.as_mut()
+            {
+                editor.redo();
+                mask_changed = true;
+            }
+            if ui
+                .add_enabled(has_mask, theme::secondary_button("反选"))
+                .clicked()
+                && let Some(editor) = self.cropper.mask_editor.as_mut()
+            {
+                editor.invert_mask();
+                mask_changed = true;
+            }
+            if ui
+                .add_enabled(has_mask, theme::secondary_button("清空"))
+                .clicked()
+                && let Some(editor) = self.cropper.mask_editor.as_mut()
+            {
+                editor.clear_mask();
+                mask_changed = true;
+            }
+            if ui
+                .add(theme::secondary_button("重置裁剪"))
+                .on_hover_text("丢弃当前涂抹，重新按框选区域生成空白蒙版")
+                .clicked()
+            {
+                reset_crop = true;
+            }
+        });
+
+        // Nearest-neighbour zoomable painting canvas.
+        ui.add_space(6.0);
+        let zoom = (CROPPER_MASK_CANVAS_MAX.x / editor_w.max(1) as f32)
+            .min(CROPPER_MASK_CANVAS_MAX.y / editor_h.max(1) as f32)
+            .clamp(0.1, 8.0);
+        let display = Vec2::new(
+            (editor_w.max(1) as f32 * zoom).max(24.0),
+            (editor_h.max(1) as f32 * zoom).max(24.0),
+        );
+        let (row_rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), display.y + 8.0),
+            Sense::hover(),
+        );
+        let mask_rect = egui::Rect::from_center_size(row_rect.center(), display);
+        let resp = ui.interact(
+            mask_rect,
+            ui.id().with("maa5771-cropper-mask-canvas"),
+            Sense::click_and_drag(),
+        );
+        let painter = ui.painter().with_clip_rect(mask_rect);
+        painter.rect_filled(mask_rect, 4.0, Color32::from_black_alpha(150));
+        if let Some(texture) = self.cropper.mask_texture.as_ref() {
+            painter.image(
+                texture.id(),
+                mask_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        painter.rect_stroke(
+            mask_rect,
+            4.0,
+            Stroke::new(1.0, theme::separator()),
+            egui::StrokeKind::Inside,
+        );
+
+        let scale_x = (mask_rect.width() / editor_w.max(1) as f32).max(f32::EPSILON);
+        let scale_y = (mask_rect.height() / editor_h.max(1) as f32).max(f32::EPSILON);
+        let to_mask = |pos: egui::Pos2| -> (i32, i32) {
+            (
+                ((pos.x - mask_rect.min.x) / scale_x).floor() as i32,
+                ((pos.y - mask_rect.min.y) / scale_y).floor() as i32,
+            )
+        };
+        let radius = self.cropper.mask_brush_radius;
+        let paint_masked = !self.cropper.mask_erase_mode;
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (x, y) = to_mask(pos);
+            if let Some(editor) = self.cropper.mask_editor.as_mut() {
+                editor.begin_stroke();
+                editor.paint_point(x, y, radius, paint_masked);
+            }
+            self.cropper.mask_last_pos = Some((x, y));
+            mask_changed = true;
+        } else if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (x, y) = to_mask(pos);
+            let (last_x, last_y) = self.cropper.mask_last_pos.unwrap_or((x, y));
+            if let Some(editor) = self.cropper.mask_editor.as_mut() {
+                editor.paint_line(
+                    last_x as f32,
+                    last_y as f32,
+                    x as f32,
+                    y as f32,
+                    radius,
+                    paint_masked,
+                );
+            }
+            self.cropper.mask_last_pos = Some((x, y));
+            mask_changed = true;
+        }
+        if resp.drag_stopped() {
+            if let Some(editor) = self.cropper.mask_editor.as_mut() {
+                editor.end_stroke();
+            }
+            self.cropper.mask_last_pos = None;
+            mask_changed = true;
+        }
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let (x, y) = to_mask(pos);
+            if let Some(editor) = self.cropper.mask_editor.as_mut() {
+                editor.begin_stroke();
+                editor.paint_point(x, y, radius, paint_masked);
+                editor.end_stroke();
+            }
+            mask_changed = true;
+        }
+
+        if mask_changed {
+            self.refresh_mask_texture(&ctx);
+        }
+        if reset_crop {
+            self.cropper.mask_editor = None;
+            self.cropper.mask_source_key = None;
+            self.cropper.mask_texture = None;
+            self.set_toast(LogLevel::Info, "已重置绿幕涂抹");
+        }
+
+        let masked_pixels = self
+            .cropper
+            .mask_editor
+            .as_ref()
+            .map(TemplateMaskEditor::masked_pixel_count)
+            .unwrap_or(0);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "模板尺寸 {editor_w}×{editor_h} · 已涂抹 {masked_pixels} 像素（保存时自动启用 green_mask）"
+            ))
+            .size(11.5)
+            .color(theme::secondary_label()),
+        );
+    }
+
+    fn refresh_color_overlay(&mut self, ctx: &egui::Context) {
+        if !self.cropper.color_show_overlay {
+            self.cropper.color_overlay_texture = None;
+            self.cropper.color_overlay_preview = None;
+            self.cropper.color_overlay_dirty = true;
+            return;
+        }
+        if !self.cropper.color_overlay_dirty && self.cropper.color_overlay_texture.is_some() {
+            return;
+        }
+        let target_short = if self.cropper.resize_to_short_side {
+            self.active_display_short_side()
+        } else {
+            None
+        };
+        let method = self.cropper.color_method;
+        let lower = self.cropper.color_lower.clone();
+        let upper = self.cropper.color_upper.clone();
+        let Some(frame) = self.cropper.frame.as_ref() else {
+            return;
+        };
+        let roi = if self.cropper.include_roi {
+            self.cropper
+                .selection
+                .map(|sel| sel.expanded(self.cropper.roi_padding, frame.width, frame.height))
+        } else {
+            None
+        };
+        let Some(preview) = cropper::compute_color_match_overlay(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            roi,
+            method,
+            &lower,
+            &upper,
+            target_short,
+        ) else {
+            return;
+        };
+        let size = [preview.width as usize, preview.height as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, &preview.overlay_rgba);
+        self.cropper.color_overlay_texture =
+            Some(ctx.load_texture("maa5771-color-overlay", color, egui::TextureOptions::LINEAR));
+        self.cropper.color_overlay_preview = Some(preview);
+        self.cropper.color_overlay_dirty = false;
+    }
+
+    fn apply_color_sample(&mut self, request: ColorSampleRequest) {
+        let method = self.cropper.color_method;
+        let tolerance = self.cropper.color_tolerance.clone();
+        let sample = {
+            let Some(frame) = self.cropper.frame.as_ref() else {
+                return;
+            };
+            match request {
+                ColorSampleRequest::Pixel(x, y) => cropper::sample_color_pixel(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    x,
+                    y,
+                    method,
+                    &tolerance,
+                ),
+                ColorSampleRequest::Rect(rect) => cropper::sample_color_rect(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    rect,
+                    method,
+                    &tolerance,
+                ),
+            }
+        };
+        let Some(sample) = sample else {
+            self.set_toast(LogLevel::Warning, "取色失败：该位置不在画面范围内");
+            return;
+        };
+        self.cropper.color_lower = sample.lower;
+        self.cropper.color_upper = sample.upper;
+        self.cropper.color_sample_rgb = Some(sample.mean_rgb);
+        self.cropper.color_sample_pixels = sample.sample_pixels;
+        self.cropper.normalize_color_channels();
+        self.cropper.mark_color_overlay_dirty();
+    }
+
+    /// ROI (scaled to the controller's short side when enabled) used by both snippets and tests.
+    fn cropper_computed_roi(
+        &self,
+        frame_w: u32,
+        frame_h: u32,
+        selection: PixelRect,
+        short_side: Option<u32>,
+    ) -> Option<[i32; 4]> {
+        if !self.cropper.include_roi {
+            return None;
+        }
+        let expanded = selection.expanded(self.cropper.roi_padding, frame_w, frame_h);
+        let scaled = if self.cropper.resize_to_short_side {
+            short_side
+                .map(|target| expanded.scaled_to_short_side(frame_w, frame_h, target))
+                .unwrap_or(expanded)
+        } else {
+            expanded
+        };
+        Some(scaled.as_array().map(|value| value as i32))
+    }
+
+    fn render_cropper_color_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some((frame_w, frame_h)) = self.cropper.frame.as_ref().map(|f| (f.width, f.height))
+        else {
+            return;
+        };
+        let short_side = self.active_display_short_side();
+        ui.add_space(6.0);
+
+        let mut method = self.cropper.color_method;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("色彩空间")
+                    .size(12.0)
+                    .color(theme::secondary_label()),
+            );
+            for candidate in ColorSpaceMethod::ALL {
+                if ui
+                    .selectable_label(*candidate == method, candidate.label())
+                    .clicked()
+                {
+                    method = *candidate;
+                }
+            }
+        });
+        if method != self.cropper.color_method {
+            self.cropper.color_method = method;
+            self.cropper.color_tolerance = method.default_tolerance();
+            let channels = method.channel_names().len();
+            self.cropper.color_lower = vec![0; channels];
+            self.cropper.color_upper = method.channel_max().to_vec();
+            self.cropper.normalize_color_channels();
+            self.cropper.mark_color_overlay_dirty();
+        }
+        let method = self.cropper.color_method;
+        self.cropper.normalize_color_channels();
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let (swatch_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            match self.cropper.color_sample_rgb {
+                Some([r, g, b]) => {
+                    ui.painter()
+                        .rect_filled(swatch_rect, 4.0, Color32::from_rgb(r, g, b));
+                    ui.painter().rect_stroke(
+                        swatch_rect,
+                        4.0,
+                        Stroke::new(1.0, theme::separator()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.label(
+                        RichText::new(format!("采样 #{r:02X}{g:02X}{b:02X}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::secondary_label()),
+                    );
+                    if self.cropper.color_sample_pixels > 1 {
+                        ui.label(
+                            RichText::new(format!(
+                                "· {} 像素平均",
+                                self.cropper.color_sample_pixels
+                            ))
+                            .size(11.0)
+                            .color(theme::tertiary_label()),
+                        );
+                    }
+                }
+                None => {
+                    ui.painter().rect_stroke(
+                        swatch_rect,
+                        4.0,
+                        Stroke::new(1.0, theme::separator()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.label(
+                        RichText::new("尚未取色：点击画面取单像素，拖拽取区域平均色")
+                            .size(11.5)
+                            .color(theme::tertiary_label()),
+                    );
+                }
+            }
+        });
+
+        let channels = method.channel_names().len();
+        let maxima = method.channel_max();
+        self.cropper.normalize_color_channels();
+        let mut bounds_changed = false;
+        egui::Grid::new("maa5771-color-bounds")
+            .num_columns(4)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("通道")
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                );
+                ui.label(
+                    RichText::new("lower")
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                );
+                ui.label(
+                    RichText::new("upper")
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                );
+                ui.label(
+                    RichText::new("容差")
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                );
+                ui.end_row();
+                for index in 0..channels {
+                    let max = maxima.get(index).copied().unwrap_or(255);
+                    let name = method.channel_names().get(index).copied().unwrap_or("ch");
+                    ui.label(RichText::new(name).size(12.0));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cropper.color_lower[index])
+                                .range(0..=max),
+                        )
+                        .changed()
+                    {
+                        bounds_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cropper.color_upper[index])
+                                .range(0..=max),
+                        )
+                        .changed()
+                    {
+                        bounds_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.cropper.color_tolerance[index])
+                                .range(0..=max),
+                        )
+                        .changed()
+                    {
+                        bounds_changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+        if bounds_changed {
+            self.cropper.mark_color_overlay_dirty();
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("命中像素阈值 count")
+                    .size(12.0)
+                    .color(theme::secondary_label()),
+            );
+            ui.add(egui::DragValue::new(&mut self.cropper.color_count).range(1..=999_999));
+            if ui
+                .checkbox(&mut self.cropper.color_connected, "connected 连通域")
+                .changed()
+            {
+                self.cropper.mark_color_overlay_dirty();
+            }
+            if ui
+                .checkbox(&mut self.cropper.include_roi, "限定框选 ROI")
+                .changed()
+            {
+                self.cropper.mark_color_overlay_dirty();
+            }
+            if ui
+                .checkbox(&mut self.cropper.color_show_overlay, "实时高亮命中区域")
+                .changed()
+            {
+                self.cropper.mark_color_overlay_dirty();
+            }
+        });
+
+        if let Some(preview) = self.cropper.color_overlay_preview.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "命中 {} px（缩放估算 {} px）",
+                        preview.matched_pixels, preview.scaled_matched_pixels
+                    ))
+                    .size(11.5)
+                    .color(theme::secondary_label()),
+                );
+                if ui
+                    .add(theme::secondary_button(format!(
+                        "采用建议 count ({})",
+                        preview.suggested_count
+                    )))
+                    .clicked()
+                {
+                    self.cropper.color_count = preview.suggested_count.max(1);
+                }
+            });
+        }
+
+        let roi_pixels = self.cropper.selection.map(|selection| {
+            let expanded = selection.expanded(self.cropper.roi_padding, frame_w, frame_h);
+            if self.cropper.resize_to_short_side {
+                short_side
+                    .map(|target| expanded.scaled_to_short_side(frame_w, frame_h, target))
+                    .unwrap_or(expanded)
+            } else {
+                expanded
+            }
+        });
+        let computed_roi = match self.cropper.selection {
+            Some(selection) => self.cropper_computed_roi(frame_w, frame_h, selection, short_side),
+            None => None,
+        };
+        let count = self.cropper.color_count.max(1);
+        let connected = self.cropper.color_connected;
+        let bound_roi = if self.cropper.include_roi {
+            roi_pixels
+        } else {
+            None
+        };
+        let mut snippet = cropper::format_color_match_snippet(
+            &self.cropper.node_name,
+            method,
+            &self.cropper.color_lower,
+            &self.cropper.color_upper,
+            count,
+            bound_roi,
+            connected,
+        );
+
+        ui.add_space(6.0);
+        let return_target = self.cropper.return_target.clone();
+        let mut write_back = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(theme::secondary_button("复制 ColorMatch JSON"))
+                .clicked()
+            {
+                ctx.copy_text(snippet.clone());
+                self.set_toast(LogLevel::Success, "已复制 ColorMatch JSON 到剪贴板");
+            }
+            if let Some(target) = &return_target {
+                if ui
+                    .add(theme::primary_button("写回流程 (ColorMatch)"))
+                    .clicked()
+                {
+                    write_back = true;
+                }
+                ui.label(
+                    RichText::new(format!("将写入步骤「{}」", target.step_label))
+                        .size(11.5)
+                        .color(theme::secondary_label()),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut snippet)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(f32::INFINITY)
+                .desired_rows(7)
+                .interactive(false),
+        );
+
+        if write_back && let Some(target) = return_target {
+            self.ensure_flow_workspace_loaded();
+            self.flow_ui.push_undo_snapshot();
+            let lower = self.cropper.color_lower.clone();
+            let upper = self.cropper.color_upper.clone();
+            let applied = self.flow_ui.workspace.as_mut().is_some_and(|ws| {
+                ws.apply_color_match(
+                    &target.node_name,
+                    method.cv_code(),
+                    lower,
+                    upper,
+                    count,
+                    computed_roi,
+                    connected,
+                )
+            });
+            if applied {
+                self.flow_ui.expanded_nodes.insert(target.node_name.clone());
+                self.save_flow_workspace_and_reload();
+                self.cropper.return_target = None;
+                self.active_tab = AppTab::Flow;
+                self.set_toast(
+                    LogLevel::Success,
+                    format!("已写回 ColorMatch 到步骤「{}」", target.step_label),
+                );
+            } else {
+                self.refresh_cropper_assets();
+                self.set_toast(
+                    LogLevel::Warning,
+                    format!("未找到节点 {}（可能已被重命名或删除）", target.node_name),
+                );
+            }
+        }
+    }
+
+    /// Save the cropped (or masked) template PNG and optionally write it back into the flow node.
+    fn save_cropper_template(
+        &mut self,
+        image_root: &Path,
+        short_side: Option<u32>,
+        write_back: bool,
+    ) {
+        let Some(selection) = self.cropper.selection else {
+            self.set_toast(LogLevel::Warning, "请先在画面上框选模板区域");
+            return;
+        };
+        let Some((frame_w, frame_h)) = self.cropper.frame.as_ref().map(|f| (f.width, f.height))
+        else {
+            self.set_toast(LogLevel::Warning, "请先载入或截取一张画面");
+            return;
+        };
+        let target_short = if self.cropper.resize_to_short_side {
+            short_side
+        } else {
+            None
+        };
+        let uses_mask = self.cropper.mask_source_key == Some((selection, target_short))
+            && self
+                .cropper
+                .mask_editor
+                .as_ref()
+                .is_some_and(|e| e.has_mask());
+        let rel_input = self.cropper.target_rel_path.clone();
+        // Borrow the frame / mask editor only inside this block so later `&mut self` calls are free.
+        let saved = {
+            let masked_editor = if uses_mask {
+                self.cropper.mask_editor.as_ref().filter(|e| e.has_mask())
+            } else {
+                None
+            };
+            match (masked_editor, self.cropper.frame.as_ref()) {
+                (Some(editor), _) => cropper::save_rgba_png(
+                    image_root,
+                    &rel_input,
+                    editor.width(),
+                    editor.height(),
+                    &editor.export_rgba(),
+                ),
+                (None, Some(frame)) => cropper::save_cropped_png(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                    selection,
+                    image_root,
+                    &rel_input,
+                    target_short,
+                ),
+                (None, None) => Err("请先载入或截取一张画面".to_owned()),
+            }
+        };
+
+        match saved {
+            Ok((rel, dest, saved_w, saved_h)) => {
+                let msg = format!("已保存 {rel} ({saved_w}×{saved_h})");
+                self.cropper.last_saved_info = Some(format!("{msg} → {}", dest.display()));
+                self.push_log(LogLevel::Success, "取图", msg.clone());
+                if write_back {
+                    let Some(target) = self.cropper.return_target.clone() else {
+                        self.set_toast(LogLevel::Warning, "当前没有关联的流程步骤");
+                        return;
+                    };
+                    let roi = self.cropper_computed_roi(frame_w, frame_h, selection, short_side);
+                    let threshold = f64::from(self.cropper.threshold);
+                    self.ensure_flow_workspace_loaded();
+                    self.flow_ui.push_undo_snapshot();
+                    let applied = self.flow_ui.workspace.as_mut().is_some_and(|ws| {
+                        ws.apply_cropped_template_with_mask(
+                            &target.node_name,
+                            &rel,
+                            roi,
+                            threshold,
+                            Some(uses_mask),
+                        )
+                    });
+                    if applied {
+                        self.flow_ui.expanded_nodes.insert(target.node_name.clone());
+                        self.save_flow_workspace_and_reload();
+                        self.cropper.return_target = None;
+                        self.active_tab = AppTab::Flow;
+                        self.set_toast(
+                            LogLevel::Success,
+                            format!("已保存 {rel} 并写回步骤「{}」", target.step_label),
+                        );
+                    } else {
+                        self.refresh_cropper_assets();
+                        self.set_toast(
+                            LogLevel::Warning,
+                            format!(
+                                "图片已保存，但未找到节点 {}（可能已被重命名或删除）",
+                                target.node_name
+                            ),
+                        );
+                    }
+                } else {
+                    self.refresh_cropper_assets();
+                    self.set_toast(LogLevel::Success, msg);
+                    if self.runtime_state.is_ready() && !self.run_state.is_busy() {
+                        self.request_load_resources();
+                    }
+                }
+            }
+            Err(err) => {
+                self.push_log(LogLevel::Error, "取图", err.clone());
+                self.set_toast(LogLevel::Error, err);
+            }
+        }
+    }
+
+    /// Build and dispatch an in-cropper recognition test for the current tool mode.
+    fn request_cropper_reco_test(&mut self, request_draw: bool) {
+        if self.cropper.pending_reco_test {
+            return;
+        }
+        let Some((frame_w, frame_h)) = self.cropper.frame.as_ref().map(|f| (f.width, f.height))
+        else {
+            self.set_toast(LogLevel::Warning, "请先载入或截取一张画面");
+            return;
+        };
+        let short_side = self.active_display_short_side();
+        let target_short = if self.cropper.resize_to_short_side {
+            short_side
+        } else {
+            None
+        };
+        let (display_short, display_long, display_raw) = self.active_display_scaling();
+        let mut override_images: Vec<OverrideImageSpec> = Vec::new();
+
+        let (reco_type, reco_param_json) = match self.cropper.tool_mode {
+            CropperToolMode::ColorPicker => {
+                let mut param = serde_json::Map::new();
+                param.insert(
+                    "method".into(),
+                    serde_json::json!(self.cropper.color_method.cv_code()),
+                );
+                param.insert("lower".into(), serde_json::json!(self.cropper.color_lower));
+                param.insert("upper".into(), serde_json::json!(self.cropper.color_upper));
+                param.insert(
+                    "count".into(),
+                    serde_json::json!(self.cropper.color_count.max(1)),
+                );
+                param.insert(
+                    "connected".into(),
+                    serde_json::json!(self.cropper.color_connected),
+                );
+                let roi = match self.cropper.selection {
+                    Some(selection) => {
+                        self.cropper_computed_roi(frame_w, frame_h, selection, short_side)
+                    }
+                    None => None,
+                };
+                if let Some(roi) = roi {
+                    param.insert("roi".into(), serde_json::json!(roi));
+                }
+                (
+                    "ColorMatch".to_owned(),
+                    serde_json::to_string(&param).unwrap_or_else(|_| "{}".to_owned()),
+                )
+            }
+            CropperToolMode::Crop | CropperToolMode::MaskBrush => {
+                let Some(selection) = self.cropper.selection else {
+                    self.set_toast(LogLevel::Warning, "请先在画面上框选模板区域");
+                    return;
+                };
+                let masked_pixels = match self.cropper.mask_source_key {
+                    Some(key) if key == (selection, target_short) => {
+                        self.cropper.mask_editor.as_ref().map(|editor| {
+                            (
+                                editor.width(),
+                                editor.height(),
+                                editor.export_rgba(),
+                                editor.has_mask(),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                let pixels = match masked_pixels {
+                    Some(pixels) => pixels,
+                    None => {
+                        let built = self.cropper.frame.as_ref().map(|frame| {
+                            TemplateMaskEditor::from_cropped_rgba(
+                                &frame.rgba,
+                                frame.width,
+                                frame.height,
+                                selection,
+                                target_short,
+                            )
+                        });
+                        match built {
+                            Some(Ok(editor)) => (
+                                editor.width(),
+                                editor.height(),
+                                editor.base_rgba().to_vec(),
+                                false,
+                            ),
+                            Some(Err(err)) => {
+                                self.push_log(LogLevel::Error, "取图", err.clone());
+                                self.set_toast(LogLevel::Error, err);
+                                return;
+                            }
+                            None => return,
+                        }
+                    }
+                };
+                let (preview_w, preview_h, rgba, has_mask) = pixels;
+                let name = cropper::sanitize_relative_png_path(&self.cropper.target_rel_path)
+                    .unwrap_or_else(|_| "__cropper_preview__.png".to_owned());
+                let mut param = serde_json::Map::new();
+                param.insert("template".into(), serde_json::json!([name.clone()]));
+                param.insert(
+                    "threshold".into(),
+                    serde_json::json!(f64::from(self.cropper.threshold)),
+                );
+                param.insert("green_mask".into(), serde_json::json!(has_mask));
+                if let Some(roi) =
+                    self.cropper_computed_roi(frame_w, frame_h, selection, short_side)
+                {
+                    param.insert("roi".into(), serde_json::json!(roi));
+                }
+                override_images.push(OverrideImageSpec {
+                    name,
+                    width: preview_w,
+                    height: preview_h,
+                    rgba,
+                });
+                (
+                    "TemplateMatch".to_owned(),
+                    serde_json::to_string(&param).unwrap_or_else(|_| "{}".to_owned()),
+                )
+            }
+        };
+
+        let request_id = self.next_test_request_id;
+        self.next_test_request_id = self.next_test_request_id.saturating_add(1);
+        self.cropper.pending_reco_test = true;
+        let node_label = if self.cropper.node_name.trim().is_empty() {
+            self.cropper.target_rel_path.clone()
+        } else {
+            self.cropper.node_name.clone()
+        };
+        self.engine
+            .send(EngineCommand::TestRecognition(RecognitionTestRequest {
+                request_id,
+                target: RecognitionTestTarget::CropperPreview,
+                label: format!("取图预览 · {node_label}"),
+                reco_type,
+                reco_param_json,
+                frame: self.cropper.frame.clone(),
+                use_live_screencap: false,
+                display_short_side: display_short,
+                display_long_side: display_long,
+                display_raw,
+                resource_label: self.active_resource_label(),
+                bundle_paths: self.active_bundle_paths(),
+                override_images,
+                request_draw,
+            }));
+    }
+
+    fn render_cropper_live_test(&mut self, ui: &mut egui::Ui) {
+        let mut run_test = false;
+        page_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("单步识别自测").size(15.5).strong());
+                status_pill(ui, self.cropper.tool_mode.label(), theme::blue());
+                if self.cropper.pending_reco_test {
+                    status_pill(ui, "识别中", theme::blue());
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "使用当前画面（含框选 / 绿幕 / 取色参数）在引擎中真实执行一次识别，不写回流程。",
+                )
+                .size(11.5)
+                .color(theme::tertiary_label()),
+            );
+            ui.add_space(6.0);
+
+            let needs_selection = self.cropper.tool_mode != CropperToolMode::ColorPicker;
+            let can_test = self.runtime_state.is_ready()
+                && !self.run_state.is_busy()
+                && self.cropper.frame.is_some()
+                && !self.cropper.pending_reco_test
+                && (!needs_selection || self.cropper.selection.is_some());
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.cropper.pending_reco_test {
+                    "识别中…"
+                } else {
+                    "立即测试识别"
+                };
+                if ui
+                    .add_enabled(can_test, theme::primary_button(label))
+                    .clicked()
+                {
+                    run_test = true;
+                }
+                ui.checkbox(&mut self.cropper.test_request_draw, "绘制调试框");
+                if !self.runtime_state.is_ready() {
+                    ui.label(
+                        RichText::new("引擎未就绪")
+                            .size(11.5)
+                            .color(theme::orange()),
+                    );
+                } else if self.cropper.frame.is_none() {
+                    ui.label(
+                        RichText::new("请先载入画面")
+                            .size(11.5)
+                            .color(theme::orange()),
+                    );
+                } else if needs_selection && self.cropper.selection.is_none() {
+                    ui.label(
+                        RichText::new("请先框选模板区域")
+                            .size(11.5)
+                            .color(theme::orange()),
+                    );
+                }
+            });
+
+            if self.cropper.pending_reco_test {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+
+            if let Some(result) = self.cropper.last_reco_test.clone() {
+                ui.add_space(8.0);
+                self.render_cropper_test_result(ui, &result);
+            }
+        });
+
+        if run_test {
+            let request_draw = self.cropper.test_request_draw;
+            self.request_cropper_reco_test(request_draw);
+        }
+    }
+
+    fn render_cropper_test_result(&mut self, ui: &mut egui::Ui, result: &RecognitionTestResult) {
+        let (pill, color) = if !result.ok {
+            ("错误", theme::red())
+        } else if result.hit {
+            ("命中", theme::green())
+        } else {
+            ("未命中", theme::orange())
+        };
+        let (scaled_w, scaled_h) = result.scaled_resolution;
+        ui.horizontal_wrapped(|ui| {
+            status_pill(ui, pill, color);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} ms · 缩放 {scaled_w}×{scaled_h}",
+                    result.reco_type, result.elapsed_ms
+                ))
+                .size(11.5)
+                .color(theme::secondary_label()),
+            );
+        });
+        if let Some(err) = &result.error {
+            ui.label(RichText::new(err).size(11.5).color(theme::red()));
+        }
+        if result.ok {
+            let mut adopt_threshold: Option<f64> = None;
+            if result.reco_type.eq_ignore_ascii_case("ColorMatch") {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(count) = result.best_count {
+                        ui.label(
+                            RichText::new(format!("命中像素 {count}"))
+                                .size(11.5)
+                                .color(theme::secondary_label()),
+                        );
+                    }
+                    let rect = result.box_rect;
+                    ui.label(
+                        RichText::new(format!(
+                            "区域 [{}, {}, {}×{}]",
+                            rect[0], rect[1], rect[2], rect[3]
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                    );
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(best) = result.best_score {
+                        ui.label(
+                            RichText::new(format!("最佳分数 {best:.4}"))
+                                .size(11.5)
+                                .color(theme::green()),
+                        );
+                    }
+                    if let Some(second) = result.second_score {
+                        ui.label(
+                            RichText::new(format!("次佳 {second:.4}"))
+                                .size(11.5)
+                                .color(theme::tertiary_label()),
+                        );
+                    }
+                    if let Some(suggested) = result.suggested_threshold
+                        && ui
+                            .add(theme::secondary_button(format!(
+                                "采用推荐阈值 ({suggested:.2})"
+                            )))
+                            .clicked()
+                    {
+                        adopt_threshold = Some(suggested);
+                    }
+                });
+            }
+            if let Some(threshold) = adopt_threshold {
+                self.cropper.threshold = (threshold as f32).clamp(0.50, 0.98);
+                self.set_toast(
+                    LogLevel::Success,
+                    format!("阈值已更新为 {:.2}", self.cropper.threshold),
+                );
+            }
+        }
+        if result.draw_png.is_some()
+            && let Some(texture) = self.cropper.last_reco_draw_tex.as_ref()
+        {
+            ui.add_space(4.0);
+            ui.add(egui::Image::new(texture).max_height(220.0));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3361,6 +5306,8 @@ impl Maa5771App {
         let mut dirty = false;
         let mut apply_debug_opts = false;
         let mut reload_runtime = false;
+        let mut apply_inference = false;
+        let mut reload_resources = false;
 
         theme::card().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -3719,7 +5666,7 @@ impl Maa5771App {
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 if theme::switch(ui, &mut self.config.debug_save_on_error).changed() {
                     dirty = true;
@@ -3732,6 +5679,103 @@ impl Maa5771App {
                     apply_debug_opts = true;
                 }
                 ui.label("保存每步识别标注图（SaveDraw，较占磁盘）");
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("推理加速后端 (Execution Provider)")
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new("MaaFramework 在加载资源时据此初始化 ONNX Runtime 执行提供器。")
+                    .size(11.5)
+                    .color(theme::tertiary_label()),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for backend in InferenceBackend::ALL {
+                    let selected = self.config.inference_backend == *backend;
+                    let button =
+                        egui::Button::new(RichText::new(backend.short_label()).size(12.0).color(
+                            if selected {
+                                Color32::WHITE
+                            } else {
+                                theme::secondary_label()
+                            },
+                        ))
+                        .fill(if selected {
+                            theme::blue()
+                        } else {
+                            theme::control_fill()
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected {
+                                theme::blue()
+                            } else {
+                                theme::separator()
+                            },
+                        ))
+                        .corner_radius(10.0)
+                        .min_size(Vec2::new(84.0, 28.0));
+                    if ui
+                        .add(button)
+                        .on_hover_text(backend.description())
+                        .clicked()
+                        && !selected
+                    {
+                        self.config.inference_backend = *backend;
+                        dirty = true;
+                        apply_inference = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(self.config.inference_backend.description())
+                    .size(11.5)
+                    .color(theme::secondary_label()),
+            );
+            if self.config.inference_backend.needs_device_id() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("GPU 设备编号");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.inference_device_id).range(0..=8),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                        apply_inference = true;
+                    }
+                    ui.label(
+                        RichText::new("（0 为默认设备，多显卡时按系统枚举顺序选择）")
+                            .size(11.0)
+                            .color(theme::tertiary_label()),
+                    );
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("切换后端后会自动生效（如资源已加载，将在下次重载资源时应用）")
+                        .size(11.0)
+                        .color(theme::tertiary_label()),
+                );
+                if ui
+                    .add_enabled(
+                        self.runtime_state.is_ready() && !self.run_state.is_busy(),
+                        theme::secondary_button("立即重载资源"),
+                    )
+                    .clicked()
+                {
+                    dirty = true;
+                    apply_inference = true;
+                    reload_resources = true;
+                }
             });
 
             ui.add_space(10.0);
@@ -3793,6 +5837,19 @@ impl Maa5771App {
         if dirty {
             self.mark_dirty();
         }
+        if apply_inference {
+            self.apply_inference_backend();
+            if reload_resources {
+                self.request_load_resources();
+                self.set_toast(
+                    LogLevel::Info,
+                    format!(
+                        "已切换推理后端为 {}，正在重载资源",
+                        self.config.inference_backend.short_label()
+                    ),
+                );
+            }
+        }
         if apply_debug_opts && self.runtime_state.is_ready() {
             self.engine.send(EngineCommand::ApplyDebugOptions {
                 save_draw: self.config.debug_save_draw,
@@ -3851,6 +5908,7 @@ impl eframe::App for Maa5771App {
         }
         self.sync_theme(ctx);
         self.process_engine_events(ctx);
+        self.drain_file_picker(ctx);
         self.flush_config_if_dirty(false);
     }
 
@@ -4197,6 +6255,55 @@ fn level_color(level: LogLevel) -> Color32 {
         LogLevel::Warning => theme::orange(),
         LogLevel::Error => theme::red(),
     }
+}
+
+/// Decode MaaFramework `draw_images` PNG bytes into an egui texture.
+fn decode_draw_texture(ctx: &egui::Context, name: &str, png: &[u8]) -> Option<egui::TextureHandle> {
+    let image = image::load_from_memory(png).ok()?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture(name.to_owned(), color_image, egui::TextureOptions::LINEAR))
+}
+
+/// Compact log level + Chinese summary for one recognition test result.
+fn recognition_test_summary(res: &RecognitionTestResult) -> (LogLevel, String) {
+    if !res.ok {
+        return (
+            LogLevel::Error,
+            format!(
+                "识别「{}」出错：{}",
+                res.label,
+                res.error.clone().unwrap_or_else(|| "未知错误".to_owned())
+            ),
+        );
+    }
+    let detail = if res.reco_type.eq_ignore_ascii_case("ColorMatch") {
+        res.best_count
+            .map(|count| format!("命中 {count} 像素"))
+            .unwrap_or_default()
+    } else {
+        res.best_score
+            .map(|score| format!("最佳分数 {score:.3}"))
+            .unwrap_or_default()
+    };
+    let state = if res.hit { "命中" } else { "未命中" };
+    let level = if res.hit {
+        LogLevel::Success
+    } else {
+        LogLevel::Warning
+    };
+    let tail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" · {detail}")
+    };
+    (
+        level,
+        format!(
+            "识别「{}」{state}{tail}（{} ms）",
+            res.label, res.elapsed_ms
+        ),
+    )
 }
 
 fn format_portrait_label(id: &str) -> String {
@@ -4570,6 +6677,190 @@ mod tests {
         );
     }
 
+    fn sample_reco_result(target: RecognitionTestTarget) -> RecognitionTestResult {
+        RecognitionTestResult {
+            request_id: 7,
+            target,
+            label: "测试节点".into(),
+            reco_type: "TemplateMatch".into(),
+            ok: true,
+            error: None,
+            hit: true,
+            box_rect: [4, 4, 16, 16],
+            best_score: Some(0.92),
+            second_score: Some(0.61),
+            suggested_threshold: Some(0.85),
+            best_count: None,
+            ocr_text: None,
+            candidates: vec![crate::engine::RecoCandidate {
+                box_rect: [4, 4, 16, 16],
+                score: Some(0.92),
+                count: None,
+                text: None,
+                is_best: true,
+                passed: true,
+            }],
+            sub_summaries: Vec::new(),
+            detail_json: "{}".into(),
+            draw_png: None,
+            captured_frame: None,
+            source_resolution: (64, 64),
+            scaled_resolution: (64, 64),
+            elapsed_ms: 12,
+        }
+    }
+
+    fn synthetic_frame(width: u32, height: u32) -> CapturedFrame {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[
+                    ((x * 4) % 256) as u8,
+                    ((y * 4) % 256) as u8,
+                    (((x + y) * 2) % 256) as u8,
+                    255,
+                ]);
+            }
+        }
+        CapturedFrame {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn cropper_color_jump_and_test_events_route_to_state() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut app = Maa5771App::new_headless(&ctx, AppPaths::from_root(root));
+
+        app.handle_flow_actions(vec![FlowUiAction::JumpToCropperColor {
+            node_name: "M5771_Color_Node".into(),
+            step_label: "扫描蓝色按钮".into(),
+            method: 40,
+            lower: vec![95],
+            upper: vec![125],
+        }]);
+        assert_eq!(app.active_tab(), AppTab::Cropper);
+        assert_eq!(app.cropper.tool_mode, CropperToolMode::ColorPicker);
+        assert_eq!(app.cropper.color_method, ColorSpaceMethod::Hsv);
+        assert_eq!(app.cropper.color_lower.len(), 3);
+        assert_eq!(app.cropper.color_upper.len(), 3);
+        assert_eq!(app.cropper.color_lower[0], 95);
+        assert!(app.cropper.color_overlay_dirty);
+        assert_eq!(
+            app.cropper
+                .return_target
+                .as_ref()
+                .map(|t| t.node_name.as_str()),
+            Some("M5771_Color_Node")
+        );
+
+        // Flow-node recognition results land in FlowUiState.
+        app.flow_ui
+            .pending_reco_test_nodes
+            .insert("M5771_Color_Node".into());
+        app.handle_recognition_tested(
+            &ctx,
+            sample_reco_result(RecognitionTestTarget::FlowNode {
+                node_name: "M5771_Color_Node".into(),
+            }),
+        );
+        assert!(
+            !app.flow_ui
+                .pending_reco_test_nodes
+                .contains("M5771_Color_Node")
+        );
+        assert!(
+            app.flow_ui
+                .reco_test_results
+                .contains_key("M5771_Color_Node")
+        );
+        assert!(app.flow_ui.reco_test_textures.is_empty());
+
+        // Cropper preview results land in CropperState.
+        app.cropper.pending_reco_test = true;
+        app.handle_recognition_tested(
+            &ctx,
+            sample_reco_result(RecognitionTestTarget::CropperPreview),
+        );
+        assert!(!app.cropper.pending_reco_test);
+        assert!(app.cropper.last_reco_test.is_some());
+
+        // Action results land in FlowUiState.
+        app.flow_ui
+            .pending_action_test_nodes
+            .insert("M5771_Color_Node".into());
+        app.handle_action_tested(ActionTestResult {
+            request_id: 9,
+            node_name: "M5771_Color_Node".into(),
+            label: "扫描蓝色按钮".into(),
+            action_type: "Click".into(),
+            success: true,
+            box_rect: [1, 2, 3, 4],
+            message: "动作「扫描蓝色按钮」成功（Click，状态码 0）。".into(),
+            detail_json: "{}".into(),
+            elapsed_ms: 5,
+        });
+        assert!(
+            !app.flow_ui
+                .pending_action_test_nodes
+                .contains("M5771_Color_Node")
+        );
+        assert!(
+            app.flow_ui
+                .action_test_results
+                .contains_key("M5771_Color_Node")
+        );
+    }
+
+    #[test]
+    fn renders_cropper_modes_and_settings_backend_headlessly() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut app = Maa5771App::new_headless(&ctx, AppPaths::from_root(root));
+        app.runtime_state = RuntimeState::Ready {
+            path: PathBuf::from("runtime/MaaFramework.dll"),
+            version: "v6.0.0".into(),
+        };
+        app.set_cropper_frame(&ctx, synthetic_frame(64, 64), "测试画面 (64×64)".into());
+        app.cropper.selection = PixelRect::from_points(8.0, 8.0, 40.0, 40.0, 64, 64);
+        app.cropper.resize_to_short_side = false;
+        app.cropper.include_roi = false;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1180.0, 760.0),
+            )),
+            ..Default::default()
+        };
+
+        for mode in CropperToolMode::ALL {
+            app.cropper.tool_mode = mode;
+            app.set_active_tab(AppTab::Cropper);
+            let output = ctx.run_ui(raw_input.clone(), |ui| app.render(ui));
+            assert!(
+                !output.shapes.is_empty(),
+                "cropper mode {:?} produced no egui shapes",
+                mode
+            );
+        }
+        // Rendering the MaskBrush mode must have built a mask editor for the selection.
+        assert!(app.cropper.mask_editor.is_some());
+        assert!(app.cropper.mask_texture.is_some());
+
+        app.config.inference_backend = InferenceBackend::DirectMl;
+        app.config.inference_device_id = 1;
+        app.set_active_tab(AppTab::Settings);
+        let output = ctx.run_ui(raw_input, |ui| app.render(ui));
+        assert!(
+            !output.shapes.is_empty(),
+            "settings tab with DirectML backend produced no egui shapes"
+        );
+    }
+
     #[test]
     #[ignore = "software CPU rasterizer (~5s); run with: cargo test writes_headless_page_previews -- --ignored"]
     fn writes_headless_page_previews() {
@@ -4663,5 +6954,124 @@ mod tests {
                 (AppTab::Settings, "settings-dark"),
             ],
         );
+
+        // Render dedicated P1 feature previews so visual QA covers the new panels directly.
+        {
+            let ctx = egui::Context::default();
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let mut app = Maa5771App::new_headless(&ctx, AppPaths::from_root(root));
+            app.config.ui.follow_system_dark = false;
+            app.config.ui.dark_mode = false;
+            app.sync_theme(&ctx);
+            app.runtime_state = RuntimeState::Ready {
+                path: PathBuf::from("runtime/MaaFramework.dll"),
+                version: "v6.0.0".into(),
+            };
+            app.connection_state = ConnectionState::Connected {
+                label: "桌面端（后台优先）".into(),
+                resolution: Some((1280, 720)),
+            };
+            app.config.inference_backend = InferenceBackend::DirectMl;
+            app.ocr_issues = vec![cropper::OcrModelCheck {
+                model_subdir: String::new(),
+                dir: app.paths.root.join("resource/base/model/ocr"),
+                health: cropper::OcrModelHealth::MissingFiles,
+                present_files: Vec::new(),
+                missing_files: vec![
+                    "det.onnx".to_owned(),
+                    "rec.onnx".to_owned(),
+                    "keys.txt".to_owned(),
+                ],
+                requires_det: true,
+                invalid_path: false,
+            }];
+
+            // Synthetic 640x360 frame with colored regions for Cropper visual previews.
+            let (fw, fh) = (640u32, 360u32);
+            let mut rgba = vec![0u8; (fw * fh * 4) as usize];
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = ((y * fw + x) * 4) as usize;
+                    let (r, g, b) = if (120..260).contains(&x) && (90..170).contains(&y) {
+                        (212, 162, 76) // gold button
+                    } else if (360..520).contains(&x) && (180..270).contains(&y) {
+                        (46, 138, 214) // blue card
+                    } else {
+                        ((28 + (x * 24 / fw)) as u8, (34 + (y * 28 / fh)) as u8, 52)
+                    };
+                    rgba[i] = r;
+                    rgba[i + 1] = g;
+                    rgba[i + 2] = b;
+                    rgba[i + 3] = 255;
+                }
+            }
+            app.set_cropper_frame(
+                &ctx,
+                CapturedFrame {
+                    width: fw,
+                    height: fh,
+                    rgba,
+                },
+                "预览测试画面 (640×360)".to_owned(),
+            );
+            app.cropper.selection = Some(PixelRect {
+                x: 120,
+                y: 90,
+                width: 140,
+                height: 80,
+            });
+
+            let tall_size = [1180usize, 1360usize];
+            let tall_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(tall_size[0] as f32, tall_size[1] as f32),
+                )),
+                ..Default::default()
+            };
+            let mut raster = crate::preview_render::FrameRenderer::new();
+            let mut sim_time = 0.0_f64;
+            let mut snap = |app: &mut Maa5771App, stem: &str| {
+                for _ in 0..2 {
+                    sim_time += 0.5;
+                    let mut input = tall_input.clone();
+                    input.time = Some(sim_time);
+                    let warmup = ctx.run_ui(input, |ui| app.render(ui));
+                    raster.upload_textures(&warmup);
+                }
+                sim_time += 0.5;
+                let mut input = tall_input.clone();
+                input.time = Some(sim_time);
+                let output = ctx.run_ui(input, |ui| app.render(ui));
+                let img = raster.draw(&ctx, &output, tall_size);
+                img.save(out_dir.join(format!("{stem}.png")))
+                    .expect("save P1 preview png");
+            };
+
+            app.set_active_tab(AppTab::Run);
+            snap(&mut app, "p1-run-ocr-warn");
+
+            app.set_active_tab(AppTab::Flow);
+            app.ensure_flow_workspace_loaded();
+            app.flow_ui.select_task_by_name("EventRepeat");
+            app.flow_ui.show_flowchart = true;
+            app.flow_ui.show_options_panel = true;
+            snap(&mut app, "p1-flow-graph-opts");
+
+            app.set_active_tab(AppTab::Cropper);
+            app.cropper.tool_mode = CropperToolMode::MaskBrush;
+            snap(&mut app, "p1-cropper-mask");
+
+            app.cropper.tool_mode = CropperToolMode::ColorPicker;
+            app.cropper.color_method = cropper::ColorSpaceMethod::Rgb;
+            app.cropper.color_lower = vec![190, 140, 50];
+            app.cropper.color_upper = vec![235, 185, 100];
+            app.cropper.include_roi = false;
+            app.cropper.mark_color_overlay_dirty();
+            snap(&mut app, "p1-cropper-color");
+
+            app.set_active_tab(AppTab::Settings);
+            snap(&mut app, "p1-settings-ep");
+        }
     }
 }
