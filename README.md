@@ -1,4 +1,4 @@
-# Make 5771 Great Again · MAA (`v0.9.0`)
+# Make 5771 Great Again · MAA (`v0.10.0`)
 
 面向《忘却前夜》（*Morimens*）的轻量级 **egui + MaaFramework v6** 桌面端运行壳层、可视化流程编辑器与取图工具。
 
@@ -15,19 +15,26 @@
   - 12 张内置角色立绘卡面（独立侧边栏排版，默认 `1180×760` 开箱可见，不遮挡卡片文字）
   - 17 枚内置 Q 版表情包（随待命 / 连接中 / 运行中 / 成功 / 失败 / 急停 / 缺引擎状态自动切换情绪）
   - 内嵌精简版 `NotoSansCJKsc-UI.otf`（OFL 许可），避免无中文字体环境出现豆腐块
-- **轻量内置取图工具（「取图」页）**：
+- **内置取图与调参工具（「取图」页）**：
   - 自动扫描 `pipeline/**/*.json` 中的 `TemplateMatch` 模板引用，标出待截取 / 已就绪状态
-  - 支持实时截屏、本地路径载入或直接拖拽 PNG/JPG 到窗口
-  - 鼠标拖拽框选 + 像素微调 + 自动按 `display_short_side`（默认 `720p`）等比缩放保存 PNG
-  - 保存后自动热重载 MaaFramework 资源，并可一键复制标准 MaaFramework v6 `TemplateMatch` JSON 片段（含可选外扩 ROI）
+  - 支持实时截屏、后台非阻塞系统文件选择框（Windows `comdlg32` `GetOpenFileNameW` / Linux `zenity`·`kdialog`）、本地路径载入或直接拖拽 PNG/JPG 到窗口
+  - 支持 `0.25x–6x` 画布缩放（`Ctrl+滚轮` / 工具栏）与平移（空格 / 中键拖拽）、框选与像素微调、按 `display_short_side`（默认 `720p`）等比缩放保存 PNG
+  - **绿幕涂抹（`green_mask`）**：内置像素画笔/橡皮擦、半径调节、撤销/重做、反选/清空/重置，保存为 `(0, 255, 0)` 纯绿忽略区并自动开启 `green_mask: true`
+  - **ColorMatch 交互取色**：支持 RGB(4) / HSV(40) / GRAY(6) 单点或框选采样、`lower`/`upper`/容差微调、实时洋红命中高亮预览、推荐 `count` 与一键写回流程
+  - **页内单步识别自测**：未保存 PNG 前即可通过 `Resource::override_image` 离线测试当前模板或取色参数，并在画布上直接叠加命中框与候选框
+  - 保存后自动热重载 MaaFramework 资源，并可一键复制标准 MaaFramework v6 `TemplateMatch` / `ColorMatch` JSON 片段（含可选外扩 ROI）
 - **内置可视化流程编辑器（「流程」页）**：
-  - 直接无损读写标准 `interface.json` 与 `resource/base/pipeline/*.json`，自动保留高阶字段（`option` / `focus` / `attach` / `And` / `Or` / `Custom` 等）
+  - 直接无损读写标准 `interface.json` 与 `resource/base/pipeline/*.json`，自动保留高阶字段（`option` / `focus` / `attach` / `Custom` 等）
   - 内置 3 套「新建流程」向导预设（空白 1 步 / 顺序点击 3 步 / 循环刷关骨架 5 步）与 5 种快捷步骤添加（找图点击 / 识字点击 / 等待分支 / 键盘按键 / 停止任务）
-  - 支持上/下移排序、复制、删除、全局安全重命名（同步更新所有 `next` / `on_error` / `target` / `interface.json` 引用）、单任务一键试跑、`Ctrl+S` 原子保存热重载，以及单节点原始 JSON 折叠编辑器
-  - **与「取图」页双向联动**：在任意找图步骤点击取图跳转后，框选即可点击 **保存并写回流程** 自动填入模板路径、阈值与 ROI
+  - 支持 **50 步撤销 / 重做**（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`）、**步骤拖拽排序**与上/下移、复制、删除、全局安全重命名（同步更新所有 `next` / `on_error` / `target` / `interface.json` 引用）、单任务一键试跑、`Ctrl+S` 原子保存热重载，以及单节点原始 JSON 折叠编辑器
+  - **只读迷你流程图（`flow_graph.rs`）**：分层 DAG 拓扑预览，区分 `next` 实线 / `on_error` 虚线 / `jump_back` 与循环回弧、孤立节点开关、缩放/适应，点击节点直接定位并展开对应步骤
+  - **`interface.json` 选项编辑器**：可视化增删改 `Select` / `Switch` / `Checkbox` / `Input` 选项，并绑定到任务或全局参数
+  - **单步实时调试**：展开任意步骤即可对当前截图（或即时截屏）执行识别自测与试执行动作，查看得分、候选框、推荐阈值（一键应用）、OCR 文本、`ColorMatch` 像素数与调试标注缩略图
+  - **MaaFramework v6 表单覆盖**：支持 `TemplateMatch.green_mask`、`OCR`（`engine` / `condition` / `only_rec` / `model` / `color_filter` / `replace`）、`And` / `Or` 复合识别、`StartApp` / `StopApp` / `Scroll` / `MultiSwipe` / `BindTarget`、`Click.target_method` 与节点级控制字段
+  - **与「取图」页双向联动**：在任意找图或找色步骤跳转「取图」后，可一键 **保存并写回流程** / **写回流程 (ColorMatch)** 自动回填参数
   - 同时附带官方 `schemas/interface.schema.json` 与 `schemas/pipeline.schema.json` 及 `.vscode/settings.json`，随时无缝切换 **VS Code** 或 **MaaPipelineEditor** 协同编辑
-- **快速冷启动优化**：首帧仅加载内嵌精简 CJK 字体（~451 KB）与当前可见立绘/表情；12 张立绘与 17 枚表情按需懒解码，系统大体积回退字体（如 Windows `msyh.ttc` ~20 MB）、目录扫描与 MaaFramework 动态库加载均延后到首帧显示后的后台线程执行，并在日志中输出 DLL 加载耗时。
-- **安全与诊断**：`F9` 全局急停（即时调用 `MaaTaskerPostStop` 并切换安全停止状态）、`F5` 快捷扫描窗口、`SaveOnError` / `SaveDraw` 实时开关、结构化资源加载错误诊断、「日志」页内置 `debug/on_error` 与 `debug/vision` 调试截图浏览（一键送入「取图」修正模板）、崩溃自动记录到 `crash.log`。
+- **快速冷启动优化**：首帧仅加载内嵌精简 CJK 字体（~442 KB）与当前可见立绘/表情；12 张立绘与 17 枚表情按需懒解码，系统大体积回退字体（如 Windows `msyh.ttc` ~20 MB）、目录扫描与 MaaFramework 动态库加载均延后到首帧显示后的后台线程执行，并在日志中输出 DLL 加载耗时。
+- **推理加速与安全诊断**：「设置」页支持切换推理加速后端（`Auto` / `CPU` / `DirectML` / `WebGPU` + GPU 设备编号）；启动与刷新时自动递归扫描 Pipeline 中的 PPOCR 节点并核验 `det.onnx` / `rec.onnx` / `keys.txt`（「运行」页顶部预警并支持一键打开模型目录）；提供 `F9` 全局急停（即时调用 `MaaTaskerPostStop` 并切换安全停止状态）、`F5` 快捷扫描窗口、`SaveOnError` / `SaveDraw` 实时开关、结构化资源加载错误诊断、「日志」页内置 `debug/on_error` 与 `debug/vision` 调试截图浏览（一键送入「取图」修正模板），以及崩溃自动记录到 `crash.log`。
 
 ## 目录结构
 
@@ -49,11 +56,12 @@ maa-5771/
     ├── main.rs                     # 入口与崩溃日志钩子
     ├── app.rs                      # 5 页 egui 界面（运行 / 流程 / 取图 / 日志 / 设置）
     ├── flow.rs                     # 无损 ProjectInterface V2 / Pipeline v6 工作区模型
-    ├── flow_ui.rs                  # 「流程」页可视化编辑器 UI
-    ├── engine.rs                   # 独立工作线程 + MaaFramework v6 动态封装
+    ├── flow_ui.rs                  # 「流程」页可视化编辑器 UI（含撤销重做、拖拽排序与选项编辑）
+    ├── flow_graph.rs               # 只读分层 DAG 迷你流程图渲染与定位
+    ├── engine.rs                   # 独立工作线程、MaaFramework v6 动态封装与单步测试
     ├── interface.rs                # ProjectInterface V2 解析、自检与 Override 合并
-    ├── config.rs                   # 原子写入的用户配置与清单对账
-    ├── cropper.rs                  # 截图裁剪、缩放、ROI 换算与模板扫描
+    ├── config.rs                   # 原子写入的用户配置、推理后端偏好与清单对账
+    ├── cropper.rs                  # 截图裁剪、绿幕涂抹、ColorMatch 取色、OCR 检查与文件选择器
     ├── paths.rs                    # 基于可执行文件目录的路径解析（不依赖 CWD）
     ├── theme.rs                    # 4 套主题配色与控件样式
     ├── art.rs                      # 侧边立绘栏与网格羽化渲染

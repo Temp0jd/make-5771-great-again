@@ -1,3 +1,35 @@
+## v0.10.0 · 实时单步调试、取图专业工具与流程编辑器增强
+
+### 1. 实时单步识别与动作调试（「流程」页 + 「取图」页）
+- 引擎层新增 `TestRecognition` / `TestAction`（基于 `maa-framework 2.0` 安全 API），支持在**未连接游戏窗口**时直接用缓存截图离线测试识别，并在**未保存 PNG 文件前**通过 `Resource::override_image` 测试内存裁剪与绿幕模板。
+- 自动开启并在测试后恢复调试标注图，返回匹配得分、候选框、推荐阈值、`ColorMatch` 命中像素数、OCR 文本与 `And` / `Or` 子识别摘要。
+- 「流程」页展开步骤新增 **单步实时调试** 面板：支持「测试识别（当前截图）」「截屏并测试识别」「试执行动作」、调试标注缩略图、详情 JSON 折叠查看，以及 `TemplateMatch` 一键 **应用推荐阈值**。
+- 「取图」页新增 **立即测试识别**（可选绘制调试框），并在画布上按实际缩放比例叠画命中框与候选框。
+
+### 2. 「取图」工具专业化升级
+- **绿幕忽略区涂抹（`green_mask`）**：支持像素画笔、橡皮擦、笔刷半径调节、撤销/重做、反选、清空与重置裁剪；导出 `(0, 255, 0)` 纯绿忽略区并在写回流程时自动启用 `green_mask: true`。
+- **交互式 `ColorMatch` 取色**：支持 OpenCV 色彩空间 `RGB (4)` / `HSV (40)` / `GRAY (6)`、单点/框选采样、`lower` / `upper` / 容差调节、可选限定框选 ROI、画面实时洋红命中高亮预览、缩放命中像素估算与建议 `count`，支持复制 JSON 或一键 **写回流程 (ColorMatch)**。
+- **画布缩放平移与原生文件选择器**：支持 `0.25x–6x` 缩放（`Ctrl+滚轮` / 工具栏）与平移（开关、空格或中键拖拽）；新增后台非阻塞系统文件选择框（Windows 调用 `comdlg32` `GetOpenFileNameW`，Linux 调用 `zenity` / `kdialog`）。
+
+### 3. 「流程」编辑器体验与 MaaFramework v6 能力补齐
+- **撤销 / 重做**：50 步有界历史记录（合并连续文本编辑），支持工具栏按钮与快捷键 `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`。
+- **只读迷你流程图（`src/flow_graph.rs`）**：分层 DAG 拓扑预览，区分 `next` 实线、`on_error` 虚线与 `jump_back` / 循环回弧，支持孤立节点显示开关、缩放与自适应，点击节点即可定位并展开对应步骤。
+- **步骤拖拽排序**：支持拖拽调整线性步骤顺序，实时显示落点引导线并记入撤销栈。
+- **`interface.json` 选项编辑器**：支持 `Select` / `Switch` / `Checkbox` / `Input` 四类选项的新建、编辑、删除及任务/全局绑定。
+- **MaaFramework v6 表单字段**：补齐 `TemplateMatch.green_mask`、`OCR`（`engine` / `condition` / `only_rec` / `model` / `color_filter` / `replace`）、`And` / `Or` 复合识别、动作 `StartApp` / `StopApp` / `Scroll` / `MultiSwipe` / `BindTarget`、`Click.target_method`，以及节点级 `enabled` / `inverse` / `max_hit` / `repeat` / `repeat_delay` / `pre_wait_freezes` / `post_wait_freezes` / `rate_limit`。
+
+### 4. OCR 模型文件级检查与推理加速后端切换
+- 递归扫描 Pipeline 中的 OCR 节点（含 `And` / `Or` 内联子识别，跳过 `WeChatOCR`），核验 `det.onnx` / `rec.onnx` / `keys.txt`（`only_rec: true` 仅要求后两者）；缺失时在「运行」页顶部显示橙色预警条，并提供 **打开 OCR 模型目录**（不存在时自动创建）与 **重新检测**。
+- 「设置」页新增推理加速后端切换（`Auto` / `CPU` / `DirectML` / `WebGPU`，GPU 后端可配设备编号 `0..=8`），自动持久化到 `config/config.json` 并在引擎就绪或切换时立即生效。
+
+### 质量修复与运行提示
+- 重新裁切内嵌字体 `assets/fonts/NotoSansCJKsc-UI.otf`（`451 KB → 442 KB`，1203 码位），全仓非 ASCII 字符 0 缺字。
+- 修复取图画布测试命中框未乘缩放系数、ColorMatch 实时高亮 ROI 与导出/自测不一致、极小模板绿幕画笔指针偏移、流程拖拽引导线方向与实际落点不一致等审计问题。
+- 单元测试扩展至 **85 项**（含基于 MaaFramework v6 离线动态库的绿幕 `TemplateMatch`、`ColorMatch` 与 `And` 复合识别测试）。
+- > **Windows 运行库提示**：若启动时提示 `MaaFramework.dll` `LoadLibraryExW failed`，通常是系统 `System32` 下的 Visual C++ 运行库版本过旧或混杂（`MaaFramework v6.0.0` 需新版 MSVC 运行时），请安装或修复最新版 **Microsoft Visual C++ Redistributable (x64)** 后重试。
+
+---
+
 ## v0.9.0 · 内置可视化流程编辑器与冷启动优化
 
 ### 新增：内置可视化「流程」编辑器（5 页导航）
